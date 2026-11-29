@@ -2,6 +2,8 @@ package org.koitharu.kotatsu.parsers.site.ar
 
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
@@ -96,6 +98,44 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             }
         }
         return emptyList()
+    }
+
+    /**
+     * Cloudflare can refuse OkHttp's network fingerprint on the image host even with the page's
+     * token. When a Dilar release image is refused, load the same URL in the hidden browser
+     * (same cookies and network stack as the verified reader) and return its bytes.
+     */
+    override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+        val request = chain.request()
+        val response = chain.proceed(request)
+        val isReleaseImage = request.url.host == domain && request.url.encodedPath.startsWith("/uploads/releases/")
+        if (!isReleaseImage || (response.code != 403 && response.code != 503)) return response
+        response.close()
+        val image = try {
+            kotlinx.coroutines.runBlocking { fetchImageThroughBrowser(request.url.toString()) }
+        } catch (e: Exception) {
+            null
+        }
+        if (image == null) return chain.proceed(request)
+        return okhttp3.Response.Builder()
+            .request(request)
+            .protocol(okhttp3.Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .header("Content-Type", image.first)
+            .body(image.second.toResponseBody(image.first.toMediaTypeOrNull()))
+            .build()
+    }
+
+    private suspend fun fetchImageThroughBrowser(url: String): Pair<String, ByteArray>? {
+        val raw = loaderContext.evaluateJs(url, DilarWebClient.buildImageFetchScript(), apiHeaders().toMap())
+            ?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        val value = JSONObject("{\"value\":$raw}").getString("value")
+        val dataUrl = JSONObject(value).optString("data").nullIfEmpty() ?: return null
+        val header = dataUrl.substringBefore(',')
+        val mime = header.removePrefix("data:").substringBefore(';').ifBlank { "image/webp" }
+        val bytes = loaderContext.decodeBase64(dataUrl.substringAfter(','))
+        return mime to bytes
     }
 
     private fun slugify(title: String): String = title.lowercase(Locale.ROOT)
