@@ -50,9 +50,10 @@ internal object DilarWebClient {
 
     /**
      * Prefer the decrypted response captured from the site's own client. When the site
-     * decrypts in a way the hooks cannot see, fall back to the page images the reader has
-     * rendered (the same https://dilar.tube/uploads/releases/... URLs the site uses). The DOM
-     * result is only returned once the image count has stayed the same for two polls.
+     * decrypts in a way the hooks cannot see, fall back to the page images the reader renders
+     * (URLs under /uploads/releases/, often relative, often lazy). Each poll scrolls the last
+     * image into view so lazy pages load, then returns when the number of distinct pages
+     * reaches the reader's "n / total" counter, or the list has stopped growing for a while.
      */
     fun buildReaderPollScript(requestId: String): String = """
         (function() {
@@ -60,35 +61,85 @@ internal object DilarWebClient {
           if (window[key]) return window[key];
           try {
             const urlOf = function(img) {
-              return img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
+              const raw = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
+              try { return new URL(raw, location.href).href; } catch (_) { return ''; }
             };
-            const imgs = Array.from(document.querySelectorAll('img'))
-              .map(urlOf)
-              .filter(function(u) { return u.indexOf('/uploads/releases/') !== -1 && u.indexOf('http') === 0; });
-            const state = window[key + '_dom'] || (window[key + '_dom'] = {count: -1, stable: 0, logged: false});
-            if (!state.logged && document.querySelectorAll('img').length > 0) {
-              state.logged = true;
-              const all = Array.from(document.querySelectorAll('img')).map(urlOf);
-              console.log('DILARDIAG dom imgs=' + all.length + ' releases=' + imgs.length +
-                ' blob=' + all.filter(function(u) { return u.indexOf('blob:') === 0; }).length +
-                ' data=' + all.filter(function(u) { return u.indexOf('data:') === 0; }).length +
-                ' canvas=' + document.querySelectorAll('canvas').length +
-                ' sample=' + (imgs[0] || all[0] || '').split('?')[0]);
-            }
-            if (imgs.length === 0) { state.count = -1; state.stable = 0; return null; }
-            if (imgs.length === state.count) state.stable++; else { state.count = imgs.length; state.stable = 0; }
-            if (state.stable < 2) return null;
-            const seen = {};
-            const pages = [];
-            imgs.forEach(function(u) {
-              if (seen[u]) return;
-              seen[u] = true;
-              pages.push({url: u, order: pages.length});
+            const els = Array.from(document.querySelectorAll('img')).filter(function(img) {
+              return urlOf(img).indexOf('/uploads/releases/') !== -1;
             });
-            return JSON.stringify({pages: pages});
+            const state = window[key + '_dom'] || (window[key + '_dom'] = {count: -1, stable: 0, logged: 0});
+            const urls = [];
+            const seen = {};
+            const bases = {};
+            els.forEach(function(img) {
+              const u = urlOf(img);
+              if (!u || seen[u]) return;
+              seen[u] = true;
+              urls.push(u);
+              const name = u.split('?')[0].split('/').pop().replace(/\.[a-z0-9]+${'$'}/i, '').replace(/_part\d+${'$'}/i, '');
+              bases[name] = true;
+            });
+            let total = 0;
+            const counter = (document.body ? document.body.innerText : '').match(/(\d+)\s*\/\s*(\d+)/g) || [];
+            counter.forEach(function(c) {
+              const n = parseInt(c.split('/')[1], 10);
+              if (n > total && n < 500) total = n;
+            });
+            if (state.logged < 3 && els.length > 0) {
+              state.logged++;
+              console.log('DILARDIAG dom poll imgs=' + document.querySelectorAll('img').length +
+                ' releases=' + urls.length + ' distinct=' + Object.keys(bases).length + ' total=' + total +
+                ' sample=' + (urls[0] || '').split('?')[0]);
+            }
+            // Load more lazy pages: bring the last known page into view and push every scroller down.
+            if (els.length > 0) {
+              try { els[els.length - 1].scrollIntoView({block: 'end'}); } catch (_) {}
+            }
+            try { window.scrollTo(0, document.documentElement.scrollHeight); } catch (_) {}
+            Array.from(document.querySelectorAll('*')).forEach(function(el) {
+              if (el.scrollHeight > el.clientHeight + 200 && el.clientHeight > 100) {
+                const overflow = getComputedStyle(el).overflowY;
+                if (overflow === 'auto' || overflow === 'scroll') el.scrollTop = el.scrollHeight;
+              }
+            });
+            if (urls.length === 0) { state.count = -1; state.stable = 0; return null; }
+            if (urls.length === state.count) state.stable++; else { state.count = urls.length; state.stable = 0; }
+            const complete = total > 0 && Object.keys(bases).length >= total;
+            if (!(complete && state.stable >= 2) && state.stable < 10) return null;
+            return JSON.stringify({pages: urls.map(function(u, i) { return {url: u, order: i}; })});
           } catch (e) {
             return null;
           }
+        })()
+    """.trimIndent()
+
+    /**
+     * Runs on the image URL itself, opened in the hidden browser: fetch it with the browser's own
+     * network stack and cookies and hand the bytes back as a data URL. Polled until done.
+     */
+    fun buildImageFetchScript(): String = """
+        (function() {
+          let state = window.__dilarImg;
+          if (!state) {
+            state = window.__dilarImg = {done: false};
+            fetch(location.href, {credentials: 'include', referrer: location.origin + '/'})
+              .then(function(r) {
+                if (!r.ok) throw new Error('status ' + r.status);
+                return r.blob();
+              })
+              .then(function(b) {
+                return new Promise(function(resolve, reject) {
+                  const reader = new FileReader();
+                  reader.onload = function() { resolve(reader.result); };
+                  reader.onerror = function() { reject(new Error('read failed')); };
+                  reader.readAsDataURL(b);
+                });
+              })
+              .then(function(data) { state.data = data; })
+              .catch(function(e) { state.error = String(e); })
+              .finally(function() { state.done = true; });
+          }
+          return state.done ? JSON.stringify({data: state.data || null, error: state.error || null}) : null;
         })()
     """.trimIndent()
 
