@@ -310,7 +310,7 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                 extractReaderImageUrls(doc, domain)
             }
         }
-        if (imageUrls.isEmpty()) throw ContentUnavailableException("MangaTek did not return any reader images")
+        if (imageUrls.isEmpty()) throw ContentUnavailableException("MT2: no reader images in chapter page")
         // Do not silently return text-free images if unlocking fails. Such pages
         // would otherwise be cached/downloaded as successfully completed chapters.
         val overlayPages = loadOverlayPages(doc, imageUrls.size, fullUrl)
@@ -377,7 +377,9 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
         // change cannot silently save a translated chapter without its text.
         if (textMode != "overlay" && token.isBlank()) return emptyMap()
         if (token.isEmpty() || chapterId <= 0L) {
-            throw ContentUnavailableException("MangaTek speech text is missing its unlock token; reload the chapter")
+            throw ContentUnavailableException(
+                "MT2: speech text unlock token missing (page_mode=$textMode, chapterId=$chapterId)",
+            )
         }
         // Match the public reader's cross-origin POST, including its origin and
         // exact chapter referrer. Omitting Origin can fail the API's CSRF check.
@@ -407,12 +409,16 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                         .put("token", unlockToken).put("chapterId", unlockChapterId), chapterUrl).optString("proof")
                 }.getOrNull()
                 if (currentProof.isNullOrBlank() || currentProof == payload.optString("proof")) {
-                    throw ContentUnavailableException(UNLOCK_DENIED_MESSAGE)
+                    throw ContentUnavailableException(
+                        "MT2: unlock denied 403 (page_mode=$textMode, client_proof=${if (currentProof.isNullOrBlank()) "unavailable" else "rejected"})",
+                    )
                 }
                 payload.put("proof", currentProof)
                 try { post() } catch (retryError: HttpStatusException) {
                     if (retryError.statusCode != 403) throw retryError
-                    throw ContentUnavailableException(UNLOCK_DENIED_MESSAGE)
+                    throw ContentUnavailableException(
+                        "MT2: unlock denied 403 with current client proof (page_mode=$textMode)",
+                    )
                 }
             }
         }
@@ -423,9 +429,12 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
         )
         var response = unlock(token, chapterId)
         if (!response.optBoolean("success") && !response.optBoolean("ok")) {
-            throw ContentUnavailableException("MangaTek could not unlock speech text; retry the chapter")
+            throw ContentUnavailableException(
+                "MT2: unlock rejected (page_mode=$textMode, msg=${response.optString("message").take(60)})",
+            )
         }
         var (encrypted, key, keySeed) = speechMaterial(response)
+        var diagState = "first_unlock_empty"
         if (encrypted.isBlank() || (key.isBlank() && keySeed.isBlank())) {
             // The live reader inside the shared WebView can consume the page's
             // unlock token before the parser asks: the API then answers success
@@ -442,27 +451,37 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                 chapterId = freshChapterId
                 response = unlock(token, chapterId)
                 if (!response.optBoolean("success") && !response.optBoolean("ok")) {
-                    throw ContentUnavailableException("MangaTek could not unlock speech text; retry the chapter")
+                    throw ContentUnavailableException(
+                        "MT2: unlock rejected after fresh token (msg=${response.optString("message").take(60)})",
+                    )
                 }
                 val material = speechMaterial(response)
                 encrypted = material.first
                 key = material.second
                 keySeed = material.third
+                diagState = "retried_fresh_token"
+            } else {
+                diagState = if (freshProps == null) "fresh_page_unavailable" else "fresh_token_same"
             }
         }
         if (encrypted.isBlank() || (key.isBlank() && keySeed.isBlank())) {
             // Only the server declaring the chapter baked may drop the speech
             // layer. Anything else stays an error, so untranslated images are
             // never cached as a completed chapter.
-            if (response.optString("text_mode") == "baked") return emptyMap()
-            throw ContentUnavailableException("MangaTek returned no speech text; retry the chapter")
+            val apiTextMode = response.optString("text_mode")
+            if (apiTextMode == "baked") return emptyMap()
+            val responseKeys = response.keys().asSequence().joinToString(",")
+            throw ContentUnavailableException(
+                "MT2: no speech text (page_mode=$textMode, api_mode=${apiTextMode.ifBlank { "-" }}, " +
+                    "keys=$responseKeys, state=$diagState)",
+            )
         }
         val pages = if (response.optInt("ev") >= 3 && keySeed.isNotBlank()) {
             evaluateReaderCrypto(module(), JSONObject().put("mode", "pages").put("overlay", encrypted)
                 .put("ks", keySeed).put("token", token).put("chapterId", chapterId), chapterUrl)
-                .optJSONArray("pages") ?: throw ContentUnavailableException("MangaTek returned no decrypted speech text")
+                .optJSONArray("pages") ?: throw ContentUnavailableException("MT2: speech text decryption failed (ev=${response.optInt("ev")})")
         } else decryptOverlayPages(encrypted, key)
-        if (pages.length() == 0) throw ContentUnavailableException("MangaTek speech overlay is empty")
+        if (pages.length() == 0) throw ContentUnavailableException("MT2: speech overlay decrypted to 0 pages")
         val offset = response.optInt("overlay_page_offset", props.astroInt("overlayPageOffset"))
         val overlays = buildMap {
             repeat(pages.length()) { position ->
@@ -471,13 +490,13 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                 val imageIndex = pageNumber + offset - 1
                 if ((overlayItems(page)?.length() ?: 0) > 0) {
                     if (imageIndex !in 0 until imageCount) {
-                        throw ContentUnavailableException("MangaTek speech text does not match the reader images")
+                        throw ContentUnavailableException("MT2: speech text outside image range (page=$pageNumber, offset=$offset, images=$imageCount)")
                     }
                     put(imageIndex, page)
                 }
             }
         }
-        if (overlays.isEmpty()) throw ContentUnavailableException("MangaTek returned no speech overlays")
+        if (overlays.isEmpty()) throw ContentUnavailableException("MT2: no speech overlays in ${"$"}{pages.length()} decrypted pages")
         return overlays
     }
 
