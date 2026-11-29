@@ -98,6 +98,11 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         return emptyList()
     }
 
+    private fun slugify(title: String): String = title.lowercase(Locale.ROOT)
+        .replace(Regex("[^a-z0-9]+"), "-")
+        .trim('-')
+        .ifEmpty { "x" }
+
     private fun parseMangaFromJson(json: JSONObject): Manga {
         val id = json.getString("id")
         val title = json.getString("title")
@@ -206,11 +211,11 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             state = state,
             authors = authors,
             tags = tags,
-            chapters = getChapters(id),
+            chapters = getChapters(id, json.optString("slug").nullIfEmpty() ?: slugify(title)),
         )
     }
 
-    private suspend fun getChapters(seriesId: String): List<MangaChapter> {
+    private suspend fun getChapters(seriesId: String, slug: String): List<MangaChapter> {
         val url = "https://$domain/api/series/$seriesId/chapters"
         val response = getApiJson(url)
         val chaptersJson = response.getJSONArray("chapters")
@@ -228,6 +233,11 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             
             val chapterNum = item.optString("chapter").toFloatOrNull() ?: 0f
             val volNum = item.optString("volume").toIntOrNull() ?: 0
+            val chapterSegment = if (chapterNum % 1f == 0f) {
+                chapterNum.toInt().toString()
+            } else {
+                item.optString("chapter").trim().ifEmpty { chapterNum.toString() }
+            }
             val title = item.optString("title").nullIfEmpty() ?: ""
             
             val dateStr = item.optString("created_at")
@@ -243,7 +253,9 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
                     title = title,
                     number = chapterNum,
                     volume = volNum,
-                    url = "/reader/$seriesId?release=$releaseId",
+                    // Current site route: /reader/<seriesId>/<slug>/<chapterNumber>. The release
+                    // id stays in the query so the capture script can pick the right release.
+                    url = "/reader/$seriesId/$slug/$chapterSegment?release=$releaseId",
                     uploadDate = date,
                     source = source,
                     scanlator = null,
@@ -264,9 +276,11 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         }.takeIf(String::isNotBlank)
             ?: throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
         val json = if (readerChapter) {
-            val seriesId = path.substringAfterLast('/').takeIf(String::isNotBlank)
-                ?: throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
-            val url = "https://$domain/reader/$seriesId?release=$releaseId"
+            // Old stored chapters use /reader/<seriesId>; the site no longer serves that route.
+            if (path.removePrefix("/reader/").split('/').size < 3) {
+                throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
+            }
+            val url = "https://$domain$path?release=$releaseId"
             val requestId = UUID.randomUUID().toString().replace("-", "")
             DilarWebClient.parseCapturedResult(
                 loaderContext.evaluateJsAtDocumentStart(
