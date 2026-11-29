@@ -368,8 +368,8 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
             ?.takeIf(String::isNotBlank) ?: return emptyMap()
         val props = JSONObject(rawProps)
         val textMode = props.astroString("textMode")
-        val token = props.astroString("unlockToken")
-        val chapterId = props.astroLong("chapterId")
+        var token = props.astroString("unlockToken")
+        var chapterId = props.astroLong("chapterId")
         // Baked chapters already contain their translated text in the images.
         // Their token unlocks the image list only, not a separate speech layer.
         if (textMode == "baked") return emptyMap()
@@ -379,8 +379,6 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
         if (token.isEmpty() || chapterId <= 0L) {
             throw ContentUnavailableException("MangaTek speech text is missing its unlock token; reload the chapter")
         }
-        val payload = JSONObject().put("chapterId", chapterId).put("token", token)
-            .put("proof", computeUnlockProof(token, chapterId))
         // Match the public reader's cross-origin POST, including its origin and
         // exact chapter referrer. Omitting Origin can fail the API's CSRF check.
         val headers = siteHeaders(chapterUrl).newBuilder()
@@ -388,39 +386,75 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
             .set("Origin", "https://$domain")
             .removeAll("Upgrade-Insecure-Requests")
             .build()
-        suspend fun unlock() =
-            withTimeoutOrNull(HTTP_TIMEOUT_MS) {
-                boundedWebClient.httpPost(OVERLAY_UNLOCK_URL.toHttpUrl(), payload, headers).parseJson()
-            } ?: throw SocketTimeoutException(LOAD_TIMEOUT_MESSAGE)
         var clientModule: String? = null
         suspend fun module(): String = clientModule ?: loadReaderModule(document, chapterUrl).also { clientModule = it }
-        val response = try {
-            unlock()
-        } catch (error: HttpStatusException) {
-            if (error.statusCode != 403) throw error
-            // A JSON rejection from the reader API is not a blocked chapter page.
-            // If its public client changed, ask that client's local proof helper
-            // once; never loop, forge a browser session or solve a CAPTCHA here.
-            val currentProof = runCatchingCancellable {
-                evaluateReaderCrypto(module(), JSONObject().put("mode", "proof")
-                    .put("token", token).put("chapterId", chapterId), chapterUrl).optString("proof")
-            }.getOrNull()
-            if (currentProof.isNullOrBlank() || currentProof == payload.optString("proof")) {
-                throw ContentUnavailableException(UNLOCK_DENIED_MESSAGE)
-            }
-            payload.put("proof", currentProof)
-            try { unlock() } catch (retryError: HttpStatusException) {
-                if (retryError.statusCode != 403) throw retryError
-                throw ContentUnavailableException(UNLOCK_DENIED_MESSAGE)
+        suspend fun unlock(unlockToken: String, unlockChapterId: Long): JSONObject {
+            val payload = JSONObject().put("chapterId", unlockChapterId).put("token", unlockToken)
+                .put("proof", computeUnlockProof(unlockToken, unlockChapterId))
+            suspend fun post() =
+                withTimeoutOrNull(HTTP_TIMEOUT_MS) {
+                    boundedWebClient.httpPost(OVERLAY_UNLOCK_URL.toHttpUrl(), payload, headers).parseJson()
+                } ?: throw SocketTimeoutException(LOAD_TIMEOUT_MESSAGE)
+            return try {
+                post()
+            } catch (error: HttpStatusException) {
+                if (error.statusCode != 403) throw error
+                // A JSON rejection from the reader API is not a blocked chapter page.
+                // If its public client changed, ask that client's local proof helper
+                // once; never loop, forge a browser session or solve a CAPTCHA here.
+                val currentProof = runCatchingCancellable {
+                    evaluateReaderCrypto(module(), JSONObject().put("mode", "proof")
+                        .put("token", unlockToken).put("chapterId", unlockChapterId), chapterUrl).optString("proof")
+                }.getOrNull()
+                if (currentProof.isNullOrBlank() || currentProof == payload.optString("proof")) {
+                    throw ContentUnavailableException(UNLOCK_DENIED_MESSAGE)
+                }
+                payload.put("proof", currentProof)
+                try { post() } catch (retryError: HttpStatusException) {
+                    if (retryError.statusCode != 403) throw retryError
+                    throw ContentUnavailableException(UNLOCK_DENIED_MESSAGE)
+                }
             }
         }
+        fun speechMaterial(unlockResponse: JSONObject): Triple<String, String, String> = Triple(
+            unlockResponse.optString("overlay").ifBlank { unlockResponse.optString("overlay_blob") },
+            unlockResponse.optString("key").ifBlank { unlockResponse.optString("encryption_key") },
+            unlockResponse.optString("ks"),
+        )
+        var response = unlock(token, chapterId)
         if (!response.optBoolean("success") && !response.optBoolean("ok")) {
             throw ContentUnavailableException("MangaTek could not unlock speech text; retry the chapter")
         }
-        val encrypted = response.optString("overlay").ifBlank { response.optString("overlay_blob") }
-        val key = response.optString("key").ifBlank { response.optString("encryption_key") }
-        val keySeed = response.optString("ks")
+        var (encrypted, key, keySeed) = speechMaterial(response)
         if (encrypted.isBlank() || (key.isBlank() && keySeed.isBlank())) {
+            // The live reader inside the shared WebView can consume the page's
+            // unlock token before the parser asks: the API then answers success
+            // with text_mode "baked" and no overlay, although the page still
+            // marks the chapter as overlay. Ask once more with a fresh page
+            // (fresh token) fetched without a browser.
+            val freshProps = fetchFreshChapterDocument(chapterUrl)?.let(::parseViewerProps)
+            val freshToken = freshProps?.astroString("unlockToken").orEmpty()
+            val freshChapterId = freshProps?.astroLong("chapterId") ?: 0L
+            if (freshToken.isNotEmpty() && freshChapterId > 0L &&
+                (freshToken != token || freshChapterId != chapterId)
+            ) {
+                token = freshToken
+                chapterId = freshChapterId
+                response = unlock(token, chapterId)
+                if (!response.optBoolean("success") && !response.optBoolean("ok")) {
+                    throw ContentUnavailableException("MangaTek could not unlock speech text; retry the chapter")
+                }
+                val material = speechMaterial(response)
+                encrypted = material.first
+                key = material.second
+                keySeed = material.third
+            }
+        }
+        if (encrypted.isBlank() || (key.isBlank() && keySeed.isBlank())) {
+            // Only the server declaring the chapter baked may drop the speech
+            // layer. Anything else stays an error, so untranslated images are
+            // never cached as a completed chapter.
+            if (response.optString("text_mode") == "baked") return emptyMap()
             throw ContentUnavailableException("MangaTek returned no speech text; retry the chapter")
         }
         val pages = if (response.optInt("ev") >= 3 && keySeed.isNotBlank()) {
@@ -446,6 +480,18 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
         if (overlays.isEmpty()) throw ContentUnavailableException("MangaTek returned no speech overlays")
         return overlays
     }
+
+    private suspend fun fetchFreshChapterDocument(chapterUrl: String): Document? = runCatchingCancellable {
+        withTimeoutOrNull(HTTP_TIMEOUT_MS) {
+            boundedWebClient.httpGet(chapterUrl, siteHeaders(chapterUrl)).parseHtml()
+        }
+    }.getOrNull()?.takeIf {
+        isUsablePage(it, "div.manga-page img[src], div.manga-page img[data-src], div.manga-page img[data-url]")
+    }
+
+    private fun parseViewerProps(document: Document): JSONObject? =
+        document.selectFirst("astro-island[component-url*='ChapterImageViewer']")?.attr("props")
+            ?.takeIf(String::isNotBlank)?.let(::JSONObject)
 
     private suspend fun loadReaderModule(document: Document, chapterUrl: String): String {
         val asset = document.selectFirst("astro-island[component-url*='ChapterImageViewer']")
