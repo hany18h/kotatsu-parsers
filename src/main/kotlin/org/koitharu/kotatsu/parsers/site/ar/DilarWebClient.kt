@@ -104,8 +104,9 @@ internal object DilarWebClient {
             });
             if (urls.length === 0) { state.count = -1; state.stable = 0; return null; }
             if (urls.length === state.count) state.stable++; else { state.count = urls.length; state.stable = 0; }
-            const complete = total > 0 && Object.keys(bases).length >= total;
-            if (!(complete && state.stable >= 2) && state.stable < 10) return null;
+            // The counter counts split pieces (X_part1, X_part2) separately, so compare unique URLs.
+            const complete = total > 0 && urls.length >= total;
+            if (!(complete && state.stable >= 1) && state.stable < 6) return null;
             return JSON.stringify({pages: urls.map(function(u, i) { return {url: u, order: i}; })});
           } catch (e) {
             return null;
@@ -114,32 +115,40 @@ internal object DilarWebClient {
     """.trimIndent()
 
     /**
-     * Runs on the image URL itself, opened in the hidden browser: fetch it with the browser's own
-     * network stack and cookies and hand the bytes back as a data URL. Polled until done.
+     * Runs on the first image URL opened in the hidden browser: fetch every listed image with the
+     * browser's own network stack and cookies (4 at a time) and hand them back as data URLs keyed
+     * by URL. Polled until done.
      */
-    fun buildImageFetchScript(): String = """
+    fun buildImageBatchScript(urls: List<String>): String = """
         (function() {
-          let state = window.__dilarImg;
+          let state = window.__dilarBatch;
           if (!state) {
-            state = window.__dilarImg = {done: false};
-            fetch(location.href, {credentials: 'include', referrer: location.origin + '/'})
-              .then(function(r) {
-                if (!r.ok) throw new Error('status ' + r.status);
-                return r.blob();
-              })
-              .then(function(b) {
-                return new Promise(function(resolve, reject) {
-                  const reader = new FileReader();
-                  reader.onload = function() { resolve(reader.result); };
-                  reader.onerror = function() { reject(new Error('read failed')); };
-                  reader.readAsDataURL(b);
-                });
-              })
-              .then(function(data) { state.data = data; })
-              .catch(function(e) { state.error = String(e); })
-              .finally(function() { state.done = true; });
+            state = window.__dilarBatch = {done: false, out: {}};
+            const urls = ${org.json.JSONArray(urls)};
+            let next = 0;
+            const worker = function() {
+              if (next >= urls.length) return Promise.resolve();
+              const u = urls[next++];
+              return fetch(u, {credentials: 'include', referrer: location.origin + '/'})
+                .then(function(r) {
+                  if (!r.ok) throw new Error('status ' + r.status);
+                  return r.blob();
+                })
+                .then(function(b) {
+                  return new Promise(function(resolve, reject) {
+                    const reader = new FileReader();
+                    reader.onload = function() { resolve(reader.result); };
+                    reader.onerror = function() { reject(new Error('read failed')); };
+                    reader.readAsDataURL(b);
+                  });
+                })
+                .then(function(d) { state.out[u] = d; })
+                .catch(function(e) { state.out[u] = null; })
+                .then(worker);
+            };
+            Promise.all([worker(), worker(), worker(), worker()]).then(function() { state.done = true; });
           }
-          return state.done ? JSON.stringify({data: state.data || null, error: state.error || null}) : null;
+          return state.done ? JSON.stringify(state.out) : null;
         })()
     """.trimIndent()
 
