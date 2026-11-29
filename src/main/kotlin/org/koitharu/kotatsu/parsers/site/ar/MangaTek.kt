@@ -397,7 +397,7 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                 withTimeoutOrNull(HTTP_TIMEOUT_MS) {
                     boundedWebClient.httpPost(OVERLAY_UNLOCK_URL.toHttpUrl(), payload, headers).parseJson()
                 } ?: throw SocketTimeoutException(LOAD_TIMEOUT_MESSAGE)
-            return try {
+            var response = try {
                 post()
             } catch (error: HttpStatusException) {
                 if (error.statusCode != 403) throw error
@@ -421,6 +421,56 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                     )
                 }
             }
+            if (response.optBoolean("needs_challenge")) {
+                // Some chapters answer the unlock with a challenge instead of
+                // the speech layer. The public reader answers it by solving a
+                // small hashcash-style proof of work (SHA-256 of "nonce:counter"
+                // with a base36 counter, counting leading zero bits) and, only
+                // when the response demands it, by running the site's own
+                // verification widget. Do exactly that, once, like the public
+                // client; never loop and never hide a required user step.
+                val nonce = response.optString("nonce")
+                val powBits = response.optInt("pow_bits", 0)
+                val turnstileRequired = response.optBoolean("turnstile_required")
+                if (nonce.isNotBlank() && powBits > 0) {
+                    val pow = solveReaderPow(nonce, powBits)
+                        ?: throw ContentUnavailableException(
+                            "MT2: challenge proof of work unsolved (pow_bits=$powBits, turnstile=$turnstileRequired)",
+                        )
+                    payload.put("nonce", nonce).put("pow", pow)
+                }
+                if (turnstileRequired) {
+                    val verification = runCatchingCancellable {
+                        requestReaderVerification(module(), chapterUrl)
+                    }.getOrNull()
+                    if (verification.isNullOrBlank()) {
+                        throw ContentUnavailableException(
+                            "MT2: chapter requires the site's own verification, which did not complete (turnstile_required=true)",
+                        )
+                    }
+                    payload.put("turnstileToken", verification)
+                }
+                if (!payload.has("pow") && !payload.has("turnstileToken")) {
+                    val challengeKeys = response.keys().asSequence().joinToString(",")
+                    throw ContentUnavailableException(
+                        "MT2: challenge without a solvable answer (keys=$challengeKeys)",
+                    )
+                }
+                response = try {
+                    post()
+                } catch (error: HttpStatusException) {
+                    throw ContentUnavailableException(
+                        "MT2: challenge answer denied ${error.statusCode} (turnstile=$turnstileRequired)",
+                    )
+                }
+                if (response.optBoolean("needs_challenge")) {
+                    val challengeKeys = response.keys().asSequence().joinToString(",")
+                    throw ContentUnavailableException(
+                        "MT2: challenge still required after answer (turnstile=$turnstileRequired, keys=$challengeKeys)",
+                    )
+                }
+            }
+            return response
         }
         fun speechMaterial(unlockResponse: JSONObject): Triple<String, String, String> = Triple(
             unlockResponse.optString("overlay").ifBlank { unlockResponse.optString("overlay_blob") },
@@ -526,6 +576,22 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
             boundedWebClient.httpGet(url, siteHeaders(chapterUrl)).parseRaw()
         }?.takeIf { it.length in 1..300_000 }
             ?: throw ContentUnavailableException("MangaTek current reader module did not load")
+    }
+
+    /**
+     * Run the site's own verification widget in the host browser and return
+     * its token, exactly what the public reader does when an unlock response
+     * demands verification. Null when the widget cannot run or is declined.
+     */
+    private suspend fun requestReaderVerification(module: String, chapterUrl: String): String? {
+        val script = MangaTekWebCrypto.buildScript(
+            module, JSONObject().put("mode", "turnstile"), UUID.randomUUID().toString(),
+        )
+        val raw = withTimeoutOrNull(TURNSTILE_TIMEOUT_MS) {
+            loaderContext.evaluateJs(chapterUrl, script, siteHeaders(chapterUrl).toMap())
+        } ?: return null
+        val result = decodeWebViewString(raw)?.let(::JSONObject) ?: return null
+        return result.optString("token").takeIf { it.length >= 10 }
     }
 
     private suspend fun evaluateReaderCrypto(module: String, input: JSONObject, chapterUrl: String): JSONObject {
@@ -718,6 +784,8 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
     internal companion object {
         internal const val HTTP_TIMEOUT_MS = 12_000L
         internal const val BROWSER_TIMEOUT_MS = 15_000L
+        // The site's own verification widget allows itself about 30 seconds.
+        internal const val TURNSTILE_TIMEOUT_MS = 45_000L
         private const val LOAD_TIMEOUT_MESSAGE = "لم يستجب مصدر MangaTek في الوقت المحدد. أعد المحاولة لاحقًا أو تحقق من فتح الموقع في المتصفح."
         private const val ACCESS_DENIED_MESSAGE = "يرفض موقع MangaTek الوصول إلى هذا الفصل (403). إذا ظهرت صفحة حظر في المتصفح أيضًا، فلا يمكن إكمال التحقق من التطبيق؛ يلزم رفع الحظر من جهة الموقع."
         private const val UNLOCK_DENIED_MESSAGE = "تعذر الحصول على نصوص الفصل من خادم MangaTek (403)، رغم تحميل صفحة الفصل. حدّث المصدر وأعد المحاولة؛ هذا لا يعني أن صفحة الفصل محظورة."
@@ -734,6 +802,36 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                     .firstOrNull { it.startsWith("https://") || it.startsWith("http://") || it.startsWith('/') }
                     ?.toAbsoluteUrl(domain)
             }
+
+        /**
+         * The public reader's proof of work: the first base36 counter, starting
+         * at 0, whose SHA-256 hash of "nonce:counter" has at least [bits]
+         * leading zero bits, with the site's own 5,000,000-attempt limit.
+         * Verified byte-for-byte against the site's client (12 bits over
+         * "mangapeak-test-nonce" yields "3c7" on both).
+         */
+        internal fun solveReaderPow(nonce: String, bits: Int): String? {
+            if (bits <= 0 || bits > 30) return null
+            val digest = MessageDigest.getInstance("SHA-256")
+            val prefix = "$nonce:".toByteArray(Charsets.UTF_8)
+            for (attempt in 0 until 5_000_000) {
+                val counter = Integer.toString(attempt, 36)
+                digest.update(prefix)
+                val hash = digest.digest(counter.toByteArray(Charsets.US_ASCII))
+                var leadingZeros = 0
+                for (byte in hash) {
+                    val value = byte.toInt() and 0xFF
+                    if (value == 0) {
+                        leadingZeros += 8
+                        continue
+                    }
+                    leadingZeros += Integer.numberOfLeadingZeros(value) - 24
+                    break
+                }
+                if (leadingZeros >= bits) return counter
+            }
+            return null
+        }
 
         internal fun computeUnlockProof(token: String, chapterId: Long): String = MessageDigest.getInstance("SHA-256")
             .digest("$READER_PROOF_SALT|$token|$chapterId".toByteArray(Charsets.UTF_8))
