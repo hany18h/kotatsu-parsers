@@ -48,8 +48,49 @@ internal object DilarWebClient {
         })();
     """.trimIndent()
 
-    fun buildReaderPollScript(requestId: String): String =
-        "window[${JSONObject.quote("__dilarPages_$requestId")}] || null"
+    /**
+     * Prefer the decrypted response captured from the site's own client. When the site
+     * decrypts in a way the hooks cannot see, fall back to the page images the reader has
+     * rendered (the same https://dilar.tube/uploads/releases/... URLs the site uses). The DOM
+     * result is only returned once the image count has stayed the same for two polls.
+     */
+    fun buildReaderPollScript(requestId: String): String = """
+        (function() {
+          const key = ${JSONObject.quote("__dilarPages_$requestId")};
+          if (window[key]) return window[key];
+          try {
+            const urlOf = function(img) {
+              return img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
+            };
+            const imgs = Array.from(document.querySelectorAll('img'))
+              .map(urlOf)
+              .filter(function(u) { return u.indexOf('/uploads/releases/') !== -1 && u.indexOf('http') === 0; });
+            const state = window[key + '_dom'] || (window[key + '_dom'] = {count: -1, stable: 0, logged: false});
+            if (!state.logged && document.querySelectorAll('img').length > 0) {
+              state.logged = true;
+              const all = Array.from(document.querySelectorAll('img')).map(urlOf);
+              console.log('DILARDIAG dom imgs=' + all.length + ' releases=' + imgs.length +
+                ' blob=' + all.filter(function(u) { return u.indexOf('blob:') === 0; }).length +
+                ' data=' + all.filter(function(u) { return u.indexOf('data:') === 0; }).length +
+                ' canvas=' + document.querySelectorAll('canvas').length +
+                ' sample=' + (imgs[0] || all[0] || '').split('?')[0]);
+            }
+            if (imgs.length === 0) { state.count = -1; state.stable = 0; return null; }
+            if (imgs.length === state.count) state.stable++; else { state.count = imgs.length; state.stable = 0; }
+            if (state.stable < 2) return null;
+            const seen = {};
+            const pages = [];
+            imgs.forEach(function(u) {
+              if (seen[u]) return;
+              seen[u] = true;
+              pages.push({url: u, order: pages.length});
+            });
+            return JSON.stringify({pages: pages});
+          } catch (e) {
+            return null;
+          }
+        })()
+    """.trimIndent()
 
     fun parseCapturedResult(raw: String?, url: String): JSONObject {
         if (!url.contains("/reader/")) {
