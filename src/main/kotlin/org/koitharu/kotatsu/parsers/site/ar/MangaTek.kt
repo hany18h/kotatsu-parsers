@@ -19,6 +19,7 @@ import java.net.SocketTimeoutException
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.*
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -391,8 +392,12 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
         var clientModule: String? = null
         suspend fun module(): String = clientModule ?: loadReaderModule(document, chapterUrl).also { clientModule = it }
         suspend fun unlock(unlockToken: String, unlockChapterId: Long): JSONObject {
+            // The public client sends its stored random session id on every
+            // unlock call, including the challenge answer. The server refuses
+            // the answer (repeats needs_challenge) when it is missing.
             val payload = JSONObject().put("chapterId", unlockChapterId).put("token", unlockToken)
                 .put("proof", computeUnlockProof(unlockToken, unlockChapterId))
+                .put("esid", readerEsid())
             suspend fun post() =
                 withTimeoutOrNull(HTTP_TIMEOUT_MS) {
                     boundedWebClient.httpPost(OVERLAY_UNLOCK_URL.toHttpUrl(), payload, headers).parseJson()
@@ -831,6 +836,22 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                 if (leadingZeros >= bits) return counter
             }
             return null
+        }
+
+        @Volatile
+        private var readerEsidValue: String? = null
+
+        /**
+         * The public client keeps one random 8-hex-char session id per browser
+         * profile and sends it as "esid" on every unlock call (captured from
+         * the live client: body {chapterId, token, proof, esid:"685c4a48"}).
+         * Keep one per process; the challenge answer must carry the same id
+         * as the call that was challenged.
+         */
+        internal fun readerEsid(): String = readerEsidValue ?: synchronized(this) {
+            readerEsidValue ?: ByteArray(4).also(SecureRandom()::nextBytes)
+                .joinToString("") { "%02x".format(it) }
+                .also { readerEsidValue = it }
         }
 
         internal fun computeUnlockProof(token: String, chapterId: Long): String = MessageDigest.getInstance("SHA-256")
