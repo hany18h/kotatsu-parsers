@@ -2,7 +2,13 @@ package org.koitharu.kotatsu.parsers.site.ar
 
 import org.json.JSONObject
 
-/** Run only the current public reader's local crypto; never its network/session functions. */
+/**
+ * Run only the current public reader's own client code. Local crypto modes
+ * ("proof", "pages") shadow timers and fetch so the copy cannot send requests
+ * or start UI. The "turnstile" mode is the one exception: it runs the site's
+ * own verification helper exactly as the public reader does for a normal
+ * visitor, so it needs the real window, document, timers and fetch.
+ */
 internal object MangaTekWebCrypto {
     fun buildScript(moduleSource: String, input: JSONObject, requestId: String): String {
         require(moduleSource.length in 1..300_000) { "Unexpected MangaTek client size" }
@@ -36,7 +42,13 @@ internal object MangaTekWebCrypto {
                   };
                   const noop = function(){return 0;};
                   const noNetwork = function(){throw new Error('Network disabled in crypto bridge');};
-                  const functions = factory({setInterval:noop,setTimeout:noop,clearTimeout:noop},noop,noop,noop,noNetwork);
+                  const interactive = input.mode === 'turnstile';
+                  // Turnstile mode runs the site's own verification widget for a
+                  // chapter that demands it, like the public reader itself; it
+                  // needs the real window/document, timers and fetch to do so.
+                  const functions = interactive
+                    ? factory(window, window.setInterval.bind(window), window.setTimeout.bind(window), window.clearTimeout.bind(window), window.fetch.bind(window))
+                    : factory({setInterval:noop,setTimeout:noop,clearTimeout:noop},noop,noop,noop,noNetwork);
                   if (input.mode === 'proof') {
                     // Identify a pure two-argument proof helper by its result, not
                     // a rotating minified name. Current clients can compute the
@@ -54,6 +66,20 @@ internal object MangaTekWebCrypto {
                       }
                     }
                     throw new Error('Proof helper unavailable');
+                  }
+                  if (input.mode === 'turnstile') {
+                    // Identify the site's own verification helper by the widget
+                    // render it performs (sitekey + callbacks), never by a
+                    // rotating minified name, and return only its token.
+                    const turnstile = functions.find(function(fn) {
+                      const body = Function.prototype.toString.call(fn);
+                      return fn.length === 0 && body.indexOf('sitekey') !== -1 && body.indexOf('callback') !== -1;
+                    });
+                    if (!turnstile) throw new Error('Verification helper unavailable');
+                    const token = await turnstile();
+                    if (typeof token !== 'string' || token.length < 10) throw new Error('Verification token empty');
+                    state.result = {token:token};
+                    return;
                   }
                   const decrypt = functions.find(function(fn) {
                     const body = Function.prototype.toString.call(fn);
