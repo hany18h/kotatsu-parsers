@@ -4,6 +4,7 @@ import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.ResponseBody.Companion.toResponseBody
+import kotlinx.coroutines.sync.withLock
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
@@ -100,24 +101,66 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         return emptyList()
     }
 
+    /** Page URL lists of the most recently opened chapters, used to fetch neighbours in one browser call. */
+    private val pageLists = java.util.concurrent.CopyOnWriteArrayList<List<String>>()
+
+    /** Bytes already fetched through the browser, served once to the app's image loader. */
+    private val browserImages = LinkedHashMap<String, Pair<String, ByteArray>>()
+    private var browserImagesBytes = 0L
+    private val browserFetchLock = kotlinx.coroutines.sync.Mutex()
+
+    private fun rememberPageList(urls: List<String>) {
+        val normalized = urls.map { runCatching { it.toHttpUrl().toString() }.getOrDefault(it) }
+        pageLists.add(normalized)
+        while (pageLists.size > 3) pageLists.removeAt(0)
+    }
+
+    private fun takeBrowserImage(url: String): Pair<String, ByteArray>? = synchronized(browserImages) {
+        browserImages.remove(url)?.also { browserImagesBytes -= it.second.size }
+    }
+
+    private fun storeBrowserImage(url: String, image: Pair<String, ByteArray>) = synchronized(browserImages) {
+        browserImages.put(url, image)?.let { browserImagesBytes -= it.second.size }
+        browserImagesBytes += image.second.size
+        // Keep at most about 48 MB in memory; drop the oldest first.
+        val iterator = browserImages.entries.iterator()
+        while (browserImagesBytes > 48L * 1024 * 1024 && iterator.hasNext()) {
+            val eldest = iterator.next()
+            browserImagesBytes -= eldest.value.second.size
+            iterator.remove()
+        }
+    }
+
     /**
      * Cloudflare can refuse OkHttp's network fingerprint on the image host even with the page's
-     * token. When a Dilar release image is refused, load the same URL in the hidden browser
-     * (same cookies and network stack as the verified reader) and return its bytes.
+     * token. When a Dilar release image is refused, fetch it and the next few pages of the same
+     * chapter in ONE hidden-browser call (same cookies and network stack as the verified reader),
+     * keep the extra bytes in memory, and answer from there for the following requests.
      */
     override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
         val request = chain.request()
-        val response = chain.proceed(request)
         val isReleaseImage = request.url.host == domain && request.url.encodedPath.startsWith("/uploads/releases/")
+        val url = request.url.toString()
+        if (isReleaseImage) takeBrowserImage(url)?.let { return buildImageResponse(request, it) }
+        val response = chain.proceed(request)
         if (!isReleaseImage || (response.code != 403 && response.code != 503)) return response
         response.close()
         val image = try {
-            kotlinx.coroutines.runBlocking { fetchImageThroughBrowser(request.url.toString()) }
+            kotlinx.coroutines.runBlocking {
+                browserFetchLock.withLock {
+                    // A batch started by another request may already hold this image.
+                    takeBrowserImage(url) ?: fetchBatchThroughBrowser(url)
+                }
+            }
         } catch (e: Exception) {
             null
         }
         if (image == null) return chain.proceed(request)
-        return okhttp3.Response.Builder()
+        return buildImageResponse(request, image)
+    }
+
+    private fun buildImageResponse(request: okhttp3.Request, image: Pair<String, ByteArray>): okhttp3.Response =
+        okhttp3.Response.Builder()
             .request(request)
             .protocol(okhttp3.Protocol.HTTP_1_1)
             .code(200)
@@ -125,17 +168,32 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             .header("Content-Type", image.first)
             .body(image.second.toResponseBody(image.first.toMediaTypeOrNull()))
             .build()
-    }
 
-    private suspend fun fetchImageThroughBrowser(url: String): Pair<String, ByteArray>? {
-        val raw = loaderContext.evaluateJs(url, DilarWebClient.buildImageFetchScript(), apiHeaders().toMap())
-            ?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+    private suspend fun fetchBatchThroughBrowser(url: String): Pair<String, ByteArray>? {
+        val list = pageLists.lastOrNull { url in it }
+        val batch = if (list == null) {
+            listOf(url)
+        } else {
+            val start = list.indexOf(url)
+            val cached = synchronized(browserImages) { browserImages.keys.toSet() }
+            (listOf(url) + list.drop(start + 1).filter { it !in cached }).take(BROWSER_BATCH_SIZE)
+        }
+        val raw = loaderContext.evaluateJs(
+            url,
+            DilarWebClient.buildImageBatchScript(batch),
+            apiHeaders().toMap(),
+        )?.takeIf { it.isNotBlank() && it != "null" } ?: return null
         val value = JSONObject("{\"value\":$raw}").getString("value")
-        val dataUrl = JSONObject(value).optString("data").nullIfEmpty() ?: return null
-        val header = dataUrl.substringBefore(',')
-        val mime = header.removePrefix("data:").substringBefore(';').ifBlank { "image/webp" }
-        val bytes = loaderContext.decodeBase64(dataUrl.substringAfter(','))
-        return mime to bytes
+        val out = JSONObject(value)
+        var wanted: Pair<String, ByteArray>? = null
+        for (u in batch) {
+            val dataUrl = out.optString(u).nullIfEmpty() ?: continue
+            if (!dataUrl.startsWith("data:")) continue
+            val mime = dataUrl.substringBefore(',').removePrefix("data:").substringBefore(';').ifBlank { "image/webp" }
+            val image = mime to loaderContext.decodeBase64(dataUrl.substringAfter(','))
+            if (u == url) wanted = image else storeBrowserImage(u, image)
+        }
+        return wanted
     }
 
     private fun slugify(title: String): String = title.lowercase(Locale.ROOT)
@@ -358,7 +416,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         val teamId = json.optString("init_team_id").nullIfEmpty()
             ?: json.optJSONArray("teams")?.optJSONObject(0)?.optString("id")?.nullIfEmpty()
 
-        return (0 until pagesJson.length()).sortedBy { index ->
+        val result = (0 until pagesJson.length()).sortedBy { index ->
             pagesJson.optJSONObject(index)?.optInt("order", index) ?: index
         }.map { i ->
             val page = pagesJson.getJSONObject(i)
@@ -393,6 +451,8 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
                 source = source
             )
         }
+        rememberPageList(result.map { it.url })
+        return result
     }
 
     /**
@@ -988,6 +1048,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
     }
 
     internal companion object {
+        const val BROWSER_BATCH_SIZE = 6
         const val NATIVE_CRYPTO_CAPABILITIES = "1,10,11,12,13,15,16"
 
         fun supportsNativeVersion(version: Int): Boolean = when (version) {
