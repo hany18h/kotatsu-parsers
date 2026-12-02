@@ -26,6 +26,40 @@ import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
 	@Test
+	fun refusedImageUsesAnEmptyDocumentAndFetchesOnlyTheRequestedPage() {
+		val url="https://dilar.tube/uploads/releases/fixture/hq/1.webp?t=issued"
+		val fixture=object : MangaLoaderContext() {
+			var browserRequests=0
+			override val cookieJar=MangaLoaderContextMock.cookieJar
+			override val httpClient=MangaLoaderContextMock.httpClient
+			@Deprecated("Provide a base url")
+			override suspend fun evaluateJs(script:String):String?=error("Must not load a website")
+			override suspend fun evaluateJs(baseUrl:String,script:String):String?=error("Must not load a website")
+			override suspend fun evaluateJs(baseUrl:String,script:String,headers:Map<String,String>):String?=error("Must not navigate to the image")
+			override suspend fun evaluateJsInEmptyDocument(baseUrl:String,script:String,headers:Map<String,String>):String? {
+				browserRequests++
+				assertEquals("https://dilar.tube/",baseUrl)
+				assertTrue(script.contains("const urls = ${org.json.JSONArray(listOf(url))};"))
+				assertEquals(UserAgents.CHROME_MOBILE,headers["User-Agent"])
+				return JSONObject.quote(JSONObject().put(url,"data:image/webp;base64,AQID").toString())
+			}
+			override fun getConfig(source:MangaSource)=MangaLoaderContextMock.getConfig(source)
+			override fun getDefaultUserAgent()=UserAgents.CHROME_MOBILE
+			override fun redrawImageResponse(response:Response,redraw:(Bitmap)->Bitmap)=error("Not used")
+			override fun createBitmap(width:Int,height:Int):Bitmap=error("Not used")
+		}
+		val client=OkHttpClient.Builder().addInterceptor(DilarTube(fixture)).addInterceptor { chain ->
+			Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(403).message("Forbidden")
+				.body("blocked".toResponseBody()).build()
+		}.build()
+		client.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { response ->
+			assertEquals(200,response.code)
+			assertEquals(listOf<Byte>(1,2,3),response.body!!.bytes().toList())
+		}
+		assertEquals(1,fixture.browserRequests)
+	}
+
+	@Test
 	fun shortenerGateRequestsTheOfficialUnlockRouteInsteadOfTimingOut() {
 		val error = assertThrows(DilarChapterUnlockRequired::class.java) {
 			DilarWebClient.parseCapturedResult(JSONObject.quote("""{"requires_unlock":true,"url":"https://untrusted.invalid/"}"""),
