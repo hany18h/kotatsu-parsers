@@ -56,6 +56,12 @@ internal open class GalaxyNovels(
 	pageSize = PAGE_SIZE,
 ) {
 
+    private val parserUserAgent: String
+        get() = readerUserAgent(config[userAgentKey], loaderContext.getDefaultUserAgent())
+
+    override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
+        .set("User-Agent", parserUserAgent).build()
+
 	override val configKeyDomain = ConfigKey.Domain("galaxynovels.com")
 
 	// Keep the plain desktop browser profile accepted by the public HTTP reader.
@@ -357,7 +363,7 @@ internal open class GalaxyNovels(
 			  return content ? content.outerHTML : null;
 			})()
 			""".trimIndent(),
-			mapOf("User-Agent" to config[userAgentKey], "Referer" to "https://$domain/"),
+			mapOf("User-Agent" to parserUserAgent, "Referer" to "https://$domain/"),
 		) ?: return null
 		val html = decodeWebViewString(rawResult) ?: return null
 		return Jsoup.parse(html, chapterUrl)
@@ -378,7 +384,7 @@ internal open class GalaxyNovels(
 			  return root ? root.outerHTML : null;
 			})()
 			""".trimIndent(),
-			mapOf("User-Agent" to config[userAgentKey], "Referer" to "https://$domain/"),
+			mapOf("User-Agent" to parserUserAgent, "Referer" to "https://$domain/"),
 		) ?: return null
 		val html = decodeWebViewString(rawResult) ?: return null
 		return Jsoup.parse(html, pageUrl)
@@ -415,7 +421,7 @@ internal open class GalaxyNovels(
 					url = imageUrl,
 					headers = mapOf(
 						"Referer" to chapterUrl,
-						"User-Agent" to config[userAgentKey],
+						"User-Agent" to parserUserAgent,
 					),
 				)
 			}
@@ -432,7 +438,7 @@ internal open class GalaxyNovels(
 		.add("Referer", referer)
 		.add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 		.add("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
-		.add("User-Agent", config[userAgentKey])
+		.add("User-Agent", parserUserAgent)
 		.apply {
 			if (isChapterRequest) {
 				add("Cookie", "wor_reader_js=1")

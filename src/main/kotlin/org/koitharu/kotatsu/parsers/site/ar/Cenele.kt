@@ -35,6 +35,12 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		setFirstPage(firstPage = 1, firstPageForSearch = 1)
 	}
 
+    private val parserUserAgent: String
+        get() = readerUserAgent(config[userAgentKey], loaderContext.getDefaultUserAgent())
+
+    override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
+        .set("User-Agent", parserUserAgent).build()
+
 	override val configKeyDomain = ConfigKey.Domain("cenele.com")
 	override val userAgentKey = ConfigKey.UserAgent(CENELE_BROWSER_USER_AGENT)
 
@@ -181,7 +187,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 						.add("Accept", "application/json")
 						.add("Referer", pageUrl)
 						.add("X-Requested-With", "XMLHttpRequest")
-						.add("User-Agent", config[userAgentKey])
+						.add("User-Agent", parserUserAgent)
 						.build(),
 				).parseJson()
 				check(response.optBoolean("success")) { "Cenele rejected the public chapter list request" }
@@ -308,7 +314,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 						url = url,
 						headers = mapOf(
 							"Referer" to cleanUrl,
-							"User-Agent" to config[userAgentKey],
+							"User-Agent" to parserUserAgent,
 						),
 					)
 				}
@@ -344,7 +350,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 				  return document.documentElement ? document.documentElement.outerHTML : null;
 				})()
 				""".trimIndent(),
-				mapOf("User-Agent" to config[userAgentKey], "Referer" to referer),
+				mapOf("User-Agent" to parserUserAgent, "Referer" to referer),
 			) ?: return@runCatchingCancellable null
 			decodeWebViewString(rawResult)?.let { Jsoup.parse(it, url) }
 		}
@@ -370,7 +376,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		.add("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
 		.add("Referer", referer)
 		.add("Upgrade-Insecure-Requests", "1")
-		.add("User-Agent", config[userAgentKey])
+		.add("User-Agent", parserUserAgent)
 		.apply {
 			if (noCache) {
 				add("Cache-Control", "no-cache, no-store")

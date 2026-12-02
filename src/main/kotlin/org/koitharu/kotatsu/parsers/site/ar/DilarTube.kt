@@ -44,6 +44,12 @@ import javax.crypto.spec.SecretKeySpec
 internal class DilarTube(private val loaderContext: MangaLoaderContext) :
     PagedMangaParser(loaderContext, MangaParserSource.DILARTUBE, 24) {
 
+    private val parserUserAgent: String
+        get() = readerUserAgent(config[userAgentKey], loaderContext.getDefaultUserAgent())
+
+    override fun getRequestHeaders(): Headers = super.getRequestHeaders().newBuilder()
+        .set("User-Agent", parserUserAgent).build()
+
     override val configKeyDomain = ConfigKey.Domain("dilar.tube")
 
     // Dilar rejects Android WebView user agents at nginx before its browser
@@ -115,6 +121,9 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         val url = request.url.toString()
         val response = chain.proceed(request)
         if (!isReleaseImage || (response.code != 403 && response.code != 503)) return response
+        // Retain the rejection for the host without repeating the blocked request.
+        val rejected = response.newBuilder().removeHeader("Content-Length")
+            .body(response.peekBody(64 * 1024)).build()
         response.close()
         val image = try {
             kotlinx.coroutines.runBlocking {
@@ -125,7 +134,8 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         } catch (e: Exception) {
             null
         }
-        if (image == null) return chain.proceed(request)
+        if (image == null) return rejected
+        rejected.close()
         return buildImageResponse(request, image)
     }
 
@@ -353,7 +363,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
                     baseUrl = url,
                     script = DilarWebClient.buildReaderPollScript(requestId),
                     documentStartScript = DilarWebClient.buildReaderCaptureScript(releaseId, requestId),
-                    headers = mapOf("User-Agent" to config[userAgentKey]),
+                    headers = mapOf("User-Agent" to parserUserAgent),
                 ),
                 url,
             ) } catch (required: DilarChapterUnlockRequired) {
@@ -949,7 +959,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         .add("Origin", "https://$domain")
         .add("Referer", "https://$domain/")
         .add("X-Client-Form", "mobile")
-        .add("User-Agent", config[userAgentKey])
+        .add("User-Agent", parserUserAgent)
         .apply { clientToken?.let { add("X-Client-Token", it) } }
         .build()
 

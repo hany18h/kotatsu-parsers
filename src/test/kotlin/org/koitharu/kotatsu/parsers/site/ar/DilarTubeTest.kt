@@ -25,6 +25,26 @@ import java.io.IOException
 import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
+	@Test fun chapterCaptureNeverReplacesTheRequestedReleaseWithAPrefetchedNeighbour() {
+		QuackContext.create().use { js ->
+			js.evaluate("globalThis.window=globalThis;window.top=window;")
+			js.evaluate(DilarWebClient.buildReaderCaptureScript("wanted","isolated"))
+			js.evaluate("JSON.parse('{\"id\":\"wanted\",\"storage_key\":\"team/current\",\"pages\":[{\"url\":\"current.webp\"}]}')")
+			js.evaluate("JSON.parse('{\"id\":\"other\",\"storage_key\":\"team/previous\",\"pages\":[{\"url\":\"wrong.webp\"}]}')")
+			js.evaluate("JSON.parse('{\"storage_key\":\"team/previous\",\"pages\":[{\"url\":\"wrong-fragment.webp\"}]}')")
+			val captured=JSONObject(js.evaluate("window.__dilarPages_isolated").toString())
+			assertEquals("team/current",captured.getString("storage_key"))
+			assertEquals("current.webp",captured.getJSONArray("pages").getJSONObject(0).getString("url"))
+		}
+	}
+
+	@Test fun completedImageFetchCannotSupplyTheNextImagesResult() {
+		QuackContext.create().use { js ->
+			js.evaluate("globalThis.window=globalThis;window.__dilarBatch={done:true,out:{previous:'stale'}};globalThis.location={origin:'https://fixture.invalid'};globalThis.fetch=()=>new Promise(()=>{});")
+			assertEquals(null,js.evaluate(DilarWebClient.buildImageBatchScript(listOf("https://fixture.invalid/current.webp"),"fresh")))
+			assertEquals(false,js.evaluate("window.__dilarBatch_fresh.done"))
+		}
+	}
 	@Test fun keepsProtectedAndAlternativeReleasesInTheChapterList() {
 		val parser=DilarTube(MangaLoaderContextMock)
 		val chapters=parser.parseChapterList(JSONObject("""{"chapters":[{"chapter":"26","releases":[{"id":"free","team_name":"A"},{"id":"protected","has_rev_link":true,"team_name":"B"}]}]}"""),"13409","title")
@@ -78,6 +98,7 @@ internal class DilarTubeTest {
 		val url="https://dilar.tube/uploads/releases/fixture/hq/1.webp?t=issued"
 		val fixture=object : MangaLoaderContext() {
 			var browserRequests=0
+			var browserReturnsImage=true
 			override val cookieJar=MangaLoaderContextMock.cookieJar
 			override val httpClient=MangaLoaderContextMock.httpClient
 			@Deprecated("Provide a base url")
@@ -88,23 +109,34 @@ internal class DilarTubeTest {
 				browserRequests++
 				assertEquals("https://dilar.tube/",baseUrl)
 				assertTrue(script.contains("const urls = ${org.json.JSONArray(listOf(url))};"))
-				assertEquals(UserAgents.CHROME_MOBILE,headers["User-Agent"])
-				return JSONObject.quote(JSONObject().put(url,"data:image/webp;base64,AQID").toString())
+				assertEquals(getDefaultUserAgent(),headers["User-Agent"])
+				return JSONObject.quote(JSONObject().put(url,if(browserReturnsImage) "data:image/webp;base64,AQID" else JSONObject.NULL).toString())
 			}
 			override fun getConfig(source:MangaSource)=MangaLoaderContextMock.getConfig(source)
-			override fun getDefaultUserAgent()=UserAgents.CHROME_MOBILE
+			override fun getDefaultUserAgent()=UserAgents.CHROME_MOBILE.replace("114.0.5735.196","158.0.8127.46")
 			override fun redrawImageResponse(response:Response,redraw:(Bitmap)->Bitmap)=error("Not used")
 			override fun createBitmap(width:Int,height:Int):Bitmap=error("Not used")
 		}
-		val client=OkHttpClient.Builder().addInterceptor(DilarTube(fixture)).addInterceptor { chain ->
+		val parser=DilarTube(fixture)
+		var nativeRequests=0
+		val client=OkHttpClient.Builder().addInterceptor(parser).addInterceptor { chain ->
+			nativeRequests++
+			assertEquals(fixture.getDefaultUserAgent(),chain.request().header("User-Agent"))
 			Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(403).message("Forbidden")
 				.body("blocked".toResponseBody()).build()
 		}.build()
-		client.newCall(okhttp3.Request.Builder().url(url).build()).execute().use { response ->
+		client.newCall(okhttp3.Request.Builder().url(url).headers(parser.getRequestHeaders()).build()).execute().use { response ->
 			assertEquals(200,response.code)
 			assertEquals(listOf<Byte>(1,2,3),response.body!!.bytes().toList())
 		}
 		assertEquals(1,fixture.browserRequests)
+		fixture.browserReturnsImage=false
+		client.newCall(okhttp3.Request.Builder().url(url).headers(parser.getRequestHeaders()).build()).execute().use { response ->
+			assertEquals(403,response.code)
+			assertEquals("blocked",response.body!!.string())
+		}
+		assertEquals(2,nativeRequests)
+		assertEquals(2,fixture.browserRequests)
 	}
 
 	@Test

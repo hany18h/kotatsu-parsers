@@ -19,14 +19,23 @@ internal object DilarWebClient {
           let release = null;
           const capture = function(result) {
             if (!result || typeof result !== 'object') return;
-            if (String(result.id) === wanted) {
+            const id = result.id == null ? (result.release_id == null ? result.releaseId : result.release_id) : result.id;
+            if (id != null && String(id) !== wanted) return;
+            if (id != null) {
               release = {
                 storage_key: result.storage_key || (release && release.storage_key),
                 media_token: result.media_token || (release && release.media_token)
               };
+              if (release.storage_key) window[key + '_storageKey'] = release.storage_key;
+            } else if (!release || !result.storage_key || result.storage_key !== release.storage_key) {
+              return;
             }
             const storageKey = result.storage_key || (release && release.storage_key);
-            if (release && storageKey && Array.isArray(result.pages) && result.pages.length) {
+            // Protected canvas assets are not ordinary images. The rendered
+            // reader supplies its supported fallback URLs separately.
+            if (result.assets_enc || result.scheme2 || (result.scheme && result.scheme.id === 2)) return;
+            if (release && storageKey && Array.isArray(result.pages) && result.pages.length &&
+                result.pages.every(function(page) { return page && typeof page.url === 'string' && page.url && !page.scramble; })) {
               const payload = JSON.stringify({
                 storage_key: storageKey,
                 media_token: result.media_token || release.media_token,
@@ -83,7 +92,8 @@ internal object DilarWebClient {
               try {
                 const u = new URL(raw, location.href);
                 return u.protocol === 'https:' && u.origin === location.origin &&
-                  u.pathname.indexOf('/uploads/releases/') === 0 ? u.href : null;
+                  u.pathname.indexOf('/uploads/releases/') === 0 &&
+                  (!window[key + '_storageKey'] || u.pathname.indexOf('/' + window[key + '_storageKey'] + '/') !== -1) ? u.href : null;
               } catch (_) { return null; }
             };
             const roots = Array.from(document.querySelectorAll('canvas[role="img"], img'));
@@ -111,7 +121,7 @@ internal object DilarWebClient {
               try { return new URL(raw, location.href).href; } catch (_) { return ''; }
             };
             const els = Array.from(document.querySelectorAll('img')).filter(function(img) {
-              return urlOf(img).indexOf('/uploads/releases/') !== -1;
+              return releaseUrl(urlOf(img)) !== null;
             });
             const state = window[key + '_dom'] || (window[key + '_dom'] = {count: -1, stable: 0, logged: 0});
             const urls = [];
@@ -165,11 +175,12 @@ internal object DilarWebClient {
      * browser's own network stack and cookies (4 at a time) and hand them back as data URLs keyed
      * by URL. Polled until done.
      */
-    fun buildImageBatchScript(urls: List<String>): String = """
+    fun buildImageBatchScript(urls: List<String>, requestId: String = java.util.UUID.randomUUID().toString()): String = """
         (function() {
-          let state = window.__dilarBatch;
+          const key = ${JSONObject.quote("__dilarBatch_$requestId")};
+          let state = window[key];
           if (!state) {
-            state = window.__dilarBatch = {done: false, out: {}};
+            state = window[key] = {done: false, out: {}};
             const urls = ${org.json.JSONArray(urls)};
             let next = 0;
             const worker = function() {
