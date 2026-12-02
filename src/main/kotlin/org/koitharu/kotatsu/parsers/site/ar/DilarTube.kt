@@ -385,7 +385,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             } else path
             val url = "https://$domain$readerPath?release=$releaseId"
             val requestId = UUID.randomUUID().toString().replace("-", "")
-            DilarWebClient.parseCapturedResult(
+            try { DilarWebClient.parseCapturedResult(
                 loaderContext.evaluateJsAtDocumentStart(
                     baseUrl = url,
                     script = DilarWebClient.buildReaderPollScript(requestId),
@@ -393,7 +393,9 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
                     headers = mapOf("User-Agent" to config[userAgentKey]),
                 ),
                 url,
-            )
+            ) } catch (required: DilarChapterUnlockRequired) {
+                loaderContext.requestBrowserAction(this, required.readerUrl)
+            }
         } else {
             val apiUrl = "https://$domain/api/chapters/$releaseId"
             var response = loadEncryptedJson(apiUrl)

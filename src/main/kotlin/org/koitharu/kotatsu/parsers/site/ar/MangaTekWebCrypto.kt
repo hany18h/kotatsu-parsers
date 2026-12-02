@@ -43,11 +43,51 @@ internal object MangaTekWebCrypto {
                   const noop = function(){return 0;};
                   const noNetwork = function(){throw new Error('Network disabled in crypto bridge');};
                   const interactive = input.mode === 'turnstile';
+                  // Use Turnstile's supported interaction-only appearance. The
+                  // host keeps a real attached surface, and opens a dialog only
+                  // if the widget actually requests visitor interaction.
+                  const widgetWindow = interactive ? new Proxy(window, {get:function(target, name) {
+                    const value = Reflect.get(target, name, target);
+                    if (name !== 'turnstile' || !value) return typeof value === 'function' ? value.bind(target) : value;
+                    return new Proxy(value, {get:function(api, method) {
+                      if (method !== 'render') {
+                        const fn = Reflect.get(api, method, api);
+                        return typeof fn === 'function' ? fn.bind(api) : fn;
+                      }
+                      return function(container, options) {
+                        const node = typeof container === 'string' ? document.querySelector(container) : container;
+                        if (node && node.parentElement) {
+                          let root = node;
+                          while (root.parentElement && root.parentElement !== document.body) root = root.parentElement;
+                          // Replace the website helper's backdrop with the app's
+                          // own host; retain the actual widget and all callbacks.
+                          if (root !== node && root.parentElement === document.body) {
+                            document.body.appendChild(node);
+                            root.remove();
+                          }
+                          Object.assign(node.style, {position:'fixed',bottom:'16px',right:'16px',maxWidth:'100%'});
+                        }
+                        const before = options['before-interactive-callback'];
+                        const after = options['after-interactive-callback'];
+                        return api.render(container, Object.assign({}, options, {
+                          appearance:'interaction-only',
+                          'before-interactive-callback':function() {
+                            window.__kotatsuVerificationNeedsInteraction = true;
+                            if (before) before.apply(this, arguments);
+                          },
+                          'after-interactive-callback':function() {
+                            window.__kotatsuVerificationNeedsInteraction = false;
+                            if (after) after.apply(this, arguments);
+                          }
+                        }));
+                      };
+                    }});
+                  }}) : window;
                   // Turnstile mode runs the site's own verification widget for a
                   // chapter that demands it, like the public reader itself; it
                   // needs the real window/document, timers and fetch to do so.
                   const functions = interactive
-                    ? factory(window, window.setInterval.bind(window), window.setTimeout.bind(window), window.clearTimeout.bind(window), window.fetch.bind(window))
+                    ? factory(widgetWindow, window.setInterval.bind(window), window.setTimeout.bind(window), window.clearTimeout.bind(window), window.fetch.bind(window))
                     : factory({setInterval:noop,setTimeout:noop,clearTimeout:noop},noop,noop,noop,noNetwork);
                   if (input.mode === 'proof') {
                     // Identify a pure two-argument proof helper by its result, not

@@ -43,6 +43,36 @@ import javax.crypto.spec.SecretKeySpec
 internal class MangaTekTest {
 
     @Test
+    fun turnstileUsesSupportedInteractionOnlyAppearanceAndPreservesCallbacks() {
+        val module = """
+            async function verify(){return new Promise(resolve=>{
+              window.turnstile.render({}, {sitekey:'fixture',callback:resolve});
+            });}export{verify as default};
+        """.trimIndent()
+        val script = MangaTekWebCrypto.buildScript(module, JSONObject().put("mode", "turnstile"), "interaction-fixture")
+        QuackContext.create().use { js ->
+            js.evaluate("""
+                globalThis.window=globalThis;globalThis.WebAssembly={};globalThis.crypto={subtle:{}};
+                globalThis.setTimeout=globalThis.setInterval=globalThis.clearTimeout=function(){};
+                globalThis.fetch=function(){throw Error('Unexpected network')};
+                globalThis.turnstile={render:function(node,options){
+                  globalThis.widgetAppearance=options.appearance;
+                  options['before-interactive-callback']();
+                  globalThis.interactiveRequested=window.__kotatsuVerificationNeedsInteraction;
+                  options['after-interactive-callback']();
+                  options.callback('widget-test-token');
+                }};
+            """.trimIndent())
+            var result: String? = null
+            repeat(20) { if (result == null) result = js.evaluate(script) as? String }
+            assertEquals("widget-test-token", JSONObject(requireNotNull(result)).getString("token"))
+            assertEquals("interaction-only", js.evaluate("widgetAppearance"))
+            assertEquals(true, js.evaluate("interactiveRequested"))
+            assertEquals(false, js.evaluate("window.__kotatsuVerificationNeedsInteraction"))
+        }
+    }
+
+    @Test
     fun proofMatchesTheOfficialReaderClientFromDecember2() {
         assertEquals("a20946b77a9a868e1a777e89f9f0a78c5f7a3eb9622cea75ec48a58cea6458d8",
             MangaTek.computeUnlockProof("fixture-token", 123))

@@ -3,6 +3,10 @@ package org.koitharu.kotatsu.parsers.site.ar
 import org.json.JSONObject
 import org.jsoup.HttpStatusException
 import org.koitharu.kotatsu.parsers.exception.ContentUnavailableException
+import okhttp3.HttpUrl.Companion.toHttpUrl
+
+internal class DilarChapterUnlockRequired(val readerUrl: String) :
+    java.io.IOException("يطلب مصدر Dilar إكمال خطوة فتح هذا الفصل أولًا.")
 
 /** Uses the site's public, same-origin client, not a guessed future cipher. */
 internal object DilarWebClient {
@@ -60,6 +64,15 @@ internal object DilarWebClient {
           const key = ${JSONObject.quote("__dilarPages_$requestId")};
           if (window[key]) return window[key];
           try {
+            // /r/<release> is the site's ShortenerCheck route, not an image
+            // reader. Give its automatic redirect a short grace period, then
+            // hand the official unlock step to the user instead of waiting
+            // thirty seconds for images that the server has not authorized.
+            if (/^\/r\/[^/]+\/?${'$'}/.test(location.pathname)) {
+              const started = window[key + '_unlockStarted'] || (window[key + '_unlockStarted'] = Date.now());
+              if (Date.now() - started >= 3000) return JSON.stringify({requires_unlock: true});
+              return null;
+            }
             // The reader renders protected pages as canvases. Its parent React
             // component already holds the complete ordered page list, including
             // the ordinary-image fallback used by the site's own reader.
@@ -202,6 +215,14 @@ internal object DilarWebClient {
             .getOrElse {
                 throw ContentUnavailableException("Dilar returned an invalid chapter page list")
             }
+        if (result.optBoolean("requires_unlock")) {
+            val reader = url.toHttpUrl()
+            val release = reader.queryParameter("release")
+                ?.takeIf { it.matches(Regex("[A-Za-z0-9_-]+")) }
+                ?: throw ContentUnavailableException("حدّث قائمة فصول Dilar لفتح هذا الفصل.")
+            throw DilarChapterUnlockRequired(reader.newBuilder().encodedPath("/r/$release")
+                .query(null).fragment(null).build().toString())
+        }
         if (result.optJSONArray("pages")?.length() == 0 || !result.has("pages")) {
             throw ContentUnavailableException("Dilar's reader did not return any chapter images")
         }

@@ -8,6 +8,10 @@ import org.koitharu.kotatsu.parsers.site.madara.MadaraParser
 import org.koitharu.kotatsu.parsers.model.*
 import org.jsoup.HttpStatusException
 import kotlinx.coroutines.delay
+import org.jsoup.nodes.Document
+import org.koitharu.kotatsu.parsers.exception.ContentUnavailableException
+import org.koitharu.kotatsu.parsers.util.parseHtml
+import org.koitharu.kotatsu.parsers.util.toAbsoluteUrl
 
 @MangaSourceParser("ASQORG", "3Asq", "ar")
 internal class Asq(context: MangaLoaderContext) :
@@ -18,6 +22,32 @@ internal class Asq(context: MangaLoaderContext) :
 	// archive/search pages still contain the complete manga cards.
 	override val withoutAjax = true
 	override val datePattern = "d MMMM، yyyy"
+	// Both inline and AJAX chapter lists are paginated by the current site.
+	override val selectTestAsync = "body"
+
+	override suspend fun getChapters(manga: Manga, doc: Document): List<MangaChapter> {
+		val url = manga.url.toAbsoluteUrl(domain).substringBefore('?').trimEnd('/') + "/ajax/chapters/"
+		suspend fun page(number: Int) = webClient.httpPost("$url?t=$number", emptyMap<String, String>()).parseHtml()
+		val first = if (doc.select(".listing-chapters_wrap $selectChapter").isEmpty()) page(1) else doc
+		val last = first.select(".listing-chapters_wrap .pagination a[data-page]")
+			.mapNotNull { it.attr("data-page").toIntOrNull() }.maxOrNull() ?: 1
+		if (last !in 1..1000) throw ContentUnavailableException("Invalid 3Asq chapter pagination")
+		val combined = Document.createShell("https://$domain/")
+		val seen = HashSet<String>()
+		val signatures = HashSet<List<String>>()
+		for (number in 1..last) {
+			val part = if (number == 1) first else page(number)
+			val rows = part.select(selectChapter)
+			val links = rows.map { it.selectFirst("a[href]")?.attr("href").orEmpty() }
+			if (rows.isEmpty() || links.any(String::isBlank) || !signatures.add(links)) {
+				throw ContentUnavailableException("لم يكتمل تحميل جميع فصول مانغا العاشق. أعد المحاولة.")
+			}
+			for ((index, row) in rows.withIndex()) {
+				if (seen.add(links[index])) combined.body().appendChild(row.clone())
+			}
+		}
+		return super.getChapters(manga, combined)
+	}
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> =
 		retryUnavailable { super.getListPage(page, order, filter) }

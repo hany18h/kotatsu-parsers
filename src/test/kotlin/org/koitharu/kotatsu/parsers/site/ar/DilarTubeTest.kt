@@ -25,6 +25,27 @@ import java.io.IOException
 import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
+	@Test
+	fun shortenerGateRequestsTheOfficialUnlockRouteInsteadOfTimingOut() {
+		val error = assertThrows(DilarChapterUnlockRequired::class.java) {
+			DilarWebClient.parseCapturedResult(JSONObject.quote("""{"requires_unlock":true,"url":"https://untrusted.invalid/"}"""),
+				"https://dilar.tube/reader/13409/title/25?release=206524")
+		}
+		assertEquals("https://dilar.tube/r/206524", error.readerUrl)
+	}
+
+	@Test
+	fun shortenerRouteHasABoundedGracePeriodForAutomaticRedirects() {
+		QuackContext.create().use { js ->
+			js.evaluate("globalThis.window=globalThis;globalThis.location={pathname:'/r/206524'};globalThis.now=10000;Date.now=()=>now;")
+			val script = DilarWebClient.buildReaderPollScript("gate")
+			assertEquals(null, js.evaluate(script))
+			js.evaluate("now=12999")
+			assertEquals(null, js.evaluate(script))
+			js.evaluate("now=13000")
+			assertTrue(JSONObject(js.evaluate(script) as String).getBoolean("requires_unlock"))
+		}
+	}
 
 	@Test
 	fun canvasReaderReturnsAllFallbackPagesImmediatelyAndPreservesOrder() {
