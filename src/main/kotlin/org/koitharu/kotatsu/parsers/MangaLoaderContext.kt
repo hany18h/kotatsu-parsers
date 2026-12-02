@@ -56,6 +56,13 @@ public abstract class MangaLoaderContext {
 		headers: Map<String, String>,
 	): String? = evaluateJs(baseUrl, script)
 
+	/** Execute self-contained client code in an empty same-origin document, without fetching the reader. */
+	public open suspend fun evaluateJsInEmptyDocument(
+		baseUrl: String,
+		script: String,
+		headers: Map<String, String>,
+	): String? = evaluateJs(baseUrl, script, headers)
+
 	/** Run a site's verification script in a visible, cancellable browser surface. */
 	public open suspend fun evaluateJsWithUserInteraction(
 		parser: MangaParser,

@@ -581,7 +581,13 @@ internal class MangaTekTest {
             override suspend fun evaluateJs(baseUrl: String, script: String, headers: Map<String, String>): String? {
                 assertTrue(baseUrl in listOf("https://mangatek.com/reader/fixture/1", "https://mangatek.com/manga-list?sort=latest"))
                 assertEquals(userAgent, headers["User-Agent"])
-                assertTrue(script.contains("document.readyState") || script.contains("Network disabled in crypto bridge"))
+                assertTrue(script.contains("document.readyState"), "Pure crypto must not reload the chapter website")
+                return if (browserResult != null) browserResult() else JSONObject.quote(browserHtml ?: html)
+            }
+            override suspend fun evaluateJsInEmptyDocument(baseUrl: String, script: String, headers: Map<String, String>): String? {
+                assertEquals("https://mangatek.com/reader/fixture/1", baseUrl)
+                assertEquals(userAgent, headers["User-Agent"])
+                assertTrue(script.contains("Network disabled in crypto bridge"))
                 return if (browserResult != null) browserResult() else JSONObject.quote(browserHtml ?: html)
             }
             override fun requestBrowserAction(parser: org.koitharu.kotatsu.parsers.MangaParser, url: String): Nothing {

@@ -603,7 +603,7 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
     private suspend fun evaluateReaderCrypto(module: String, input: JSONObject, chapterUrl: String): JSONObject {
         val script = MangaTekWebCrypto.buildScript(module, input, UUID.randomUUID().toString())
         val raw = withTimeoutOrNull(BROWSER_TIMEOUT_MS) {
-            loaderContext.evaluateJs(chapterUrl, script, siteHeaders(chapterUrl).toMap())
+            loaderContext.evaluateJsInEmptyDocument(chapterUrl, script, siteHeaders(chapterUrl).toMap())
         }
         val result = decodeWebViewString(raw.orEmpty())?.let(::JSONObject)
         if (result == null || result.has("error")) {
