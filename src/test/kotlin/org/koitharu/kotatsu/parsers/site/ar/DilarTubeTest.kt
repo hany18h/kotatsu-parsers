@@ -22,8 +22,44 @@ import org.koitharu.kotatsu.parsers.model.MangaParserSource
 import org.koitharu.kotatsu.parsers.model.MangaSource
 import org.koitharu.kotatsu.parsers.network.UserAgents
 import java.io.IOException
+import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
+
+	@Test
+	fun canvasReaderReturnsAllFallbackPagesImmediatelyAndPreservesOrder() {
+		QuackContext.create().use { js ->
+			js.evaluate("""
+				globalThis.window=globalThis;
+				globalThis.location={href:'https://dilar.tube/reader/456/test/1',origin:'https://dilar.tube'};
+				globalThis.URL=class {constructor(raw){this.href=raw.indexOf('https:')===0?raw:'https://dilar.tube'+raw;this.protocol='https:';this.origin=this.href.split('/').slice(0,3).join('/');this.pathname='/'+this.href.split('/').slice(3).join('/');}};
+				const pages=Array.from({length:38},(_,i)=>({src:'/uploads/releases/team/series/sq/'+i+'.webp',fallbackSrc:'/uploads/releases/team/series/hq/'+i+'.webp',scramble:{c:4,r:4}}));
+				const canvas={};canvas['__reactFiber'+'${'$'}fixture']={memoizedProps:{},return:{memoizedProps:{pages:pages},return:null}};
+				globalThis.document={querySelectorAll:()=>[canvas]};
+			""".trimIndent())
+			val result = js.evaluate(DilarWebClient.buildReaderPollScript("canvas-fixture")) as String
+			val pages = JSONObject(result).getJSONArray("pages")
+			assertEquals(38, pages.length())
+			assertEquals("https://dilar.tube/uploads/releases/team/series/hq/0.webp", pages.getJSONObject(0).getString("url"))
+			assertEquals("https://dilar.tube/uploads/releases/team/series/hq/37.webp", pages.getJSONObject(37).getString("url"))
+		}
+	}
+
+	@Test
+	fun aStablePartialImageListCannotFinishAChapterWhoseCounterSays38() {
+		QuackContext.create().use { js ->
+			js.evaluate("""
+				globalThis.window=globalThis;
+				globalThis.location={href:'https://dilar.tube/reader/456/test/1',origin:'https://dilar.tube'};
+				globalThis.URL=class {constructor(raw){this.href=raw;}};
+				const img={currentSrc:'https://dilar.tube/uploads/releases/team/series/hq/0.webp',scrollIntoView(){}};
+				globalThis.document={body:{innerText:'1 / 38'},documentElement:{scrollHeight:1},querySelectorAll:(s)=>s==='*'?[]:[img]};
+				globalThis.scrollTo=()=>{};
+			""".trimIndent())
+			val script = DilarWebClient.buildReaderPollScript("partial-fixture")
+			repeat(10) { assertEquals(null, js.evaluate(script)) }
+		}
+	}
 
 	@Test
 	fun usesBrowserUserAgentAcceptedByDilar() {

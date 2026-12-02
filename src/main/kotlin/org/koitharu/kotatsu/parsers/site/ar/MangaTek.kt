@@ -437,12 +437,15 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                 val nonce = response.optString("nonce")
                 val powBits = response.optInt("pow_bits", 0)
                 val turnstileRequired = response.optBoolean("turnstile_required")
+                // The server binds every answer to this nonce, including
+                // Turnstile-only challenges whose pow_bits is zero.
+                if (nonce.isNotBlank()) payload.put("nonce", nonce)
                 if (nonce.isNotBlank() && powBits > 0) {
                     val pow = solveReaderPow(nonce, powBits)
                         ?: throw ContentUnavailableException(
                             "MT2: challenge proof of work unsolved (pow_bits=$powBits, turnstile=$turnstileRequired)",
                         )
-                    payload.put("nonce", nonce).put("pow", pow)
+                    payload.put("pow", pow)
                 }
                 if (turnstileRequired) {
                     val verification = requestReaderVerification(module(), chapterUrl)

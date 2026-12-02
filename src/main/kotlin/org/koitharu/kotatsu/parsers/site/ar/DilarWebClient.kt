@@ -60,6 +60,39 @@ internal object DilarWebClient {
           const key = ${JSONObject.quote("__dilarPages_$requestId")};
           if (window[key]) return window[key];
           try {
+            // The reader renders protected pages as canvases. Its parent React
+            // component already holds the complete ordered page list, including
+            // the ordinary-image fallback used by the site's own reader.
+            // Read those public rendered props rather than waiting for img/src
+            // nodes that will never exist or scrolling through every canvas.
+            const releaseUrl = function(raw) {
+              if (typeof raw !== 'string' || !raw) return null;
+              try {
+                const u = new URL(raw, location.href);
+                return u.protocol === 'https:' && u.origin === location.origin &&
+                  u.pathname.indexOf('/uploads/releases/') === 0 ? u.href : null;
+              } catch (_) { return null; }
+            };
+            const roots = Array.from(document.querySelectorAll('canvas[role="img"], img'));
+            for (const node of roots) {
+              const fiberKey = Object.keys(node).find(function(k) { return k.indexOf('__reactFiber' + '${'$'}') === 0; });
+              let fiber = fiberKey && node[fiberKey];
+              for (let depth = 0; fiber && depth < 40; depth++, fiber = fiber.return) {
+                const props = fiber.memoizedProps;
+                if (!props || !Array.isArray(props.pages) || !props.pages.length) continue;
+                const pages = props.pages.map(function(page, index) {
+                  if (!page || typeof page !== 'object') return null;
+                  // A scrambled source must never be returned as an ordinary
+                  // image. fallbackSrc is what the reader renders without its
+                  // optional canvas decoder.
+                  const url = releaseUrl(page.fallbackSrc || (!page.scramble && page.src));
+                  return url ? {url: url, order: index} : null;
+                });
+                if (pages.every(function(page) { return page !== null; })) {
+                  return JSON.stringify({pages: pages});
+                }
+              }
+            }
             const urlOf = function(img) {
               const raw = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
               try { return new URL(raw, location.href).href; } catch (_) { return ''; }
@@ -106,7 +139,7 @@ internal object DilarWebClient {
             if (urls.length === state.count) state.stable++; else { state.count = urls.length; state.stable = 0; }
             // The counter counts split pieces (X_part1, X_part2) separately, so compare unique URLs.
             const complete = total > 0 && urls.length >= total;
-            if (!(complete && state.stable >= 1) && state.stable < 6) return null;
+            if (total > 0 ? !complete : state.stable < 2) return null;
             return JSON.stringify({pages: urls.map(function(u, i) { return {url: u, order: i}; })});
           } catch (e) {
             return null;

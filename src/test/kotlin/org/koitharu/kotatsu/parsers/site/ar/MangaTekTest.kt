@@ -522,10 +522,11 @@ internal class MangaTekTest {
                         if (++unlockRequests == 1) {
                             challengedSession = payload.getString("esid")
                             return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
-                                .code(200).message("Challenge").body("""{"success":true,"needs_challenge":true,"pow_bits":0,"turnstile_required":true}""".toResponseBody("application/json".toMediaType())).build()
+                                .code(200).message("Challenge").body("""{"success":true,"needs_challenge":true,"nonce":"turnstile-only-nonce","pow_bits":0,"turnstile_required":true}""".toResponseBody("application/json".toMediaType())).build()
                         }
                         assertEquals(2, unlockRequests)
                         assertEquals(challengedSession, payload.getString("esid"))
+                        assertEquals("turnstile-only-nonce", payload.getString("nonce"), "Turnstile answers require the nonce even without proof of work")
                         assertEquals("user-completed-verification", payload.getString("turnstileToken"))
                         assertEquals("fixture-token", payload.getString("token"))
                     }
