@@ -7,6 +7,18 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 internal class MarkazRiwayatTest {
+	@Test fun migratesSavedNovelWithoutChangingItsLibraryIdentity() {
+		val parser=MarkazRiwayat(org.koitharu.kotatsu.parsers.MangaLoaderContextMock)
+		val novels=parser.parseNovelList(Jsoup.parse("""<article class="wor-library-card"><h2 class="wor-library-card__title"><a href="/novel/example/">رواية</a></h2></article>""", "https://galaxynovels.com"))
+		val fresh=novels.single()
+		assertEquals(org.koitharu.kotatsu.parsers.model.MangaParserSource.MARKAZ_RIWAYAT, fresh.source)
+		val saved=fresh.copy(id=42,url="/api-novel/123",publicUrl="https://markazriwayat.com/novel/example/")
+		val upgraded=parser.upgradeSavedNovel(saved)
+		assertEquals(42L,upgraded.id)
+		assertEquals(saved.source,upgraded.source)
+		assertEquals("/novel/example/",upgraded.url)
+		assertEquals("https://galaxynovels.com/novel/example/",upgraded.publicUrl)
+	}
 
 	@Test
 	fun removesHiddenAntiCopyTextAndPromotesImages() {

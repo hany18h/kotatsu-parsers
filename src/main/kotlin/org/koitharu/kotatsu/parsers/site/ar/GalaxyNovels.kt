@@ -47,9 +47,12 @@ import java.util.EnumSet
 import java.util.Locale
 
 @MangaSourceParser("GALAXYNOVELS", "مجرة الروايات", "ar", ContentType.NOVEL)
-internal class GalaxyNovels(private val loaderContext: MangaLoaderContext) : PagedMangaParser(
+internal open class GalaxyNovels(
+	private val loaderContext: MangaLoaderContext,
+	parserSourceName: String = "GALAXYNOVELS",
+) : PagedMangaParser(
 	context = loaderContext,
-	source = MangaParserSource.GALAXYNOVELS,
+	source = MangaParserSource.valueOf(parserSourceName),
 	pageSize = PAGE_SIZE,
 ) {
 

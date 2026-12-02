@@ -26,6 +26,47 @@ import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
 	@Test
+	fun readerLinksUseAvailableChapterAssetsWithoutOpeningTheReaderOrShortener()=runBlocking {
+		val fixture=object:MangaLoaderContext() {
+			override val cookieJar=MangaLoaderContextMock.cookieJar
+			var chapterRequests=0
+			override val httpClient=OkHttpClient.Builder().addInterceptor { chain ->
+				assertEquals("/api/chapters/123",chain.request().url.encodedPath)
+				chapterRequests++
+				Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+					.body("""{"has_rev_link":true,"storage_key":"team/series","media_token":"issued-media","pages":[{"url":"1.webp"},{"url":"2.webp"}]}""".toResponseBody()).build()
+			}.build()
+			@Deprecated("Provide a base url")
+			override suspend fun evaluateJs(script:String):String?=error("Base URL required")
+			override suspend fun evaluateJs(baseUrl:String,script:String):String?=evaluateJs(baseUrl,script,emptyMap())
+			override suspend fun evaluateJs(baseUrl:String,script:String,headers:Map<String,String>):String? {
+				assertTrue(script.contains("dilar.client.credential"))
+				return JSONObject.quote("existing-token")
+			}
+			override suspend fun evaluateJsAtDocumentStart(baseUrl:String,script:String,documentStartScript:String,headers:Map<String,String>):String?=error("Available chapter must not open the website")
+			override fun getConfig(source:MangaSource)=MangaLoaderContextMock.getConfig(source)
+			override fun getDefaultUserAgent()=UserAgents.CHROME_MOBILE
+			override fun redrawImageResponse(response:Response,redraw:(Bitmap)->Bitmap)=error("Not used")
+			override fun createBitmap(width:Int,height:Int):Bitmap=error("Not used")
+		}
+		val parser=DilarTube(fixture)
+		val chapter=MangaChapter(id=123,title="Reader",number=26f,volume=0,url="/reader/13409/title/26?release=123",scanlator=null,uploadDate=0,branch=null,source=MangaParserSource.DILARTUBE)
+		val pages=parser.getPages(chapter)
+		assertEquals(2,pages.size)
+		assertEquals("https://dilar.tube/uploads/releases/team/series/hq/1.webp?t=issued-media",pages.first().url)
+		assertEquals(1,fixture.chapterRequests)
+	}
+
+	@Test
+	fun withheldOrScrambledAssetsAreNotMistakenForOpenImages() {
+		val parser=DilarTube(MangaLoaderContextMock)
+		assertFalse(parser.hasUsableDirectPages(JSONObject("""{"has_rev_link":true,"pages":[{"url":"1.webp"}]}""")))
+		assertFalse(parser.hasUsableDirectPages(JSONObject("""{"storage_key":"team","scheme":{"id":2},"pages":[{"url":"1.webp"}]}""")))
+		assertFalse(parser.hasUsableDirectPages(JSONObject("""{"storage_key":"team","pages":[{"url":"1.webp","scramble":{"c":4,"r":4}}]}""")))
+		assertFalse(parser.hasUsableDirectPages(JSONObject("""{"storage_key":"team","pages":[]}""")))
+	}
+
+	@Test
 	fun refusedImageUsesAnEmptyDocumentAndFetchesOnlyTheRequestedPage() {
 		val url="https://dilar.tube/uploads/releases/fixture/hq/1.webp?t=issued"
 		val fixture=object : MangaLoaderContext() {

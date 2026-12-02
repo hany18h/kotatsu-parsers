@@ -348,6 +348,17 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 			decodeWebViewString(rawResult)?.let { Jsoup.parse(it, url) }
 		}
 		webViewResult.getOrNull()?.takeIf { isReadyDocument(it, readySelector) }?.let { return it }
+		val blocked = directResult.getOrNull()?.let(::isBlockedDocument) == true ||
+			webViewResult.getOrNull()?.let(::isBlockedDocument) == true ||
+			generateSequence(directResult.exceptionOrNull()) { it.cause }.any {
+				(it as? org.jsoup.HttpStatusException)?.statusCode == 403 ||
+				it.javaClass.simpleName.startsWith("CloudFlare")
+			}
+		if (blocked) {
+			// A managed challenge can require a real foreground browser. Offer the
+			// public page and preserve its cookies, rather than a permanent dead end.
+			loaderContext.requestBrowserAction(this, url)
+		}
 		directResult.exceptionOrNull()?.let { throw it }
 		webViewResult.exceptionOrNull()?.let { throw it }
 		error("Cenele returned a server block page instead of public content")

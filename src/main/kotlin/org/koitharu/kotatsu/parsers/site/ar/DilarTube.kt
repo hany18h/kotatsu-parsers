@@ -5,6 +5,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
@@ -330,7 +331,12 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             chapter.url.substringAfterLast('/')
         }.takeIf(String::isNotBlank)
             ?: throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
-        val json = if (readerChapter) {
+        // The public reader may redirect to a shortener even when the authenticated
+        // chapter response already contains usable image assets. Ask the chapter
+        // endpoint first; a withheld response still follows the site's normal flow.
+        val direct = if (readerChapter) runCatchingCancellable { withTimeoutOrNull(10_000) { loadChapterJson(releaseId) } }
+            .getOrNull()?.takeIf(::hasUsableDirectPages) else null
+        val json = direct ?: if (readerChapter) {
             // Upgrade saved /reader/<seriesId> links to the public reader's
             // current route before opening the browser, retaining the release.
             val readerPath = if (path.removePrefix("/reader/").split('/').size == 1) {
@@ -354,19 +360,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
                 loaderContext.requestBrowserAction(this, required.readerUrl)
             }
         } else {
-            val apiUrl = "https://$domain/api/chapters/$releaseId"
-            var response = loadEncryptedJson(apiUrl)
-            if (response.optBoolean("free_pass_required") && response.optJSONArray("pages")?.length() == 0) {
-                val unlocked = loadUnlockedJson(apiUrl, releaseId)
-                response = unlocked.json
-                response.optJSONObject("assets_enc")?.let { encryptedAssets ->
-                    val mediaToken = response.optString("media_token").nullIfEmpty()
-                        ?: throw ContentUnavailableException("Dilar did not provide a media token")
-                    mergeJson(response, decryptMediaPayload(encryptedAssets, unlocked.freePass, mediaToken))
-                    response.remove("assets_enc")
-                }
-            }
-            response
+            loadChapterJson(releaseId)
         }
         val id = releaseId
         val pagesJson = json.getJSONArray("pages")
@@ -416,6 +410,32 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             )
         }
         return result
+    }
+
+    private suspend fun loadChapterJson(releaseId: String): JSONObject {
+        val apiUrl = "https://$domain/api/chapters/$releaseId"
+        var response = loadEncryptedJson(apiUrl)
+        if (response.optBoolean("free_pass_required") && response.optJSONArray("pages")?.length() == 0) {
+            val unlocked = loadUnlockedJson(apiUrl, releaseId)
+            response = unlocked.json
+            response.optJSONObject("assets_enc")?.let { encryptedAssets ->
+                val mediaToken = response.optString("media_token").nullIfEmpty()
+                    ?: throw ContentUnavailableException("Dilar did not provide a media token")
+                mergeJson(response, decryptMediaPayload(encryptedAssets, unlocked.freePass, mediaToken))
+                response.remove("assets_enc")
+            }
+        }
+        return response
+    }
+
+    internal fun hasUsableDirectPages(response: JSONObject): Boolean {
+        if (response.optJSONObject("assets_enc") != null || response.optJSONObject("scheme2") != null || response.optJSONObject("scheme")?.optInt("id") == 2) return false
+        if (response.optBoolean("has_rev_link") && (response.opt("storage_key") as? String).isNullOrBlank()) return false
+        val pages = response.optJSONArray("pages") ?: return false
+        return pages.length() > 0 && (0 until pages.length()).all {
+            val page = pages.optJSONObject(it)
+            page != null && (page.opt("url") as? String)?.isNotBlank() == true && page.optJSONObject("scramble") == null
+        }
     }
 
     /**

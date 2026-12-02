@@ -1,5 +1,6 @@
 package org.koitharu.kotatsu.parsers.site.ar
 
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.jsoup.Jsoup
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -8,6 +9,37 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 internal class CeneleTest {
+	@Test fun offersVerificationInsteadOfAnEmptySourceAndRetriesNativeHtmlAfterwards()=kotlinx.coroutines.runBlocking {
+		val fixture=object:org.koitharu.kotatsu.parsers.MangaLoaderContext() {
+			var verified=false
+			var browserUrl:String?=null
+			override val cookieJar=org.koitharu.kotatsu.parsers.MangaLoaderContextMock.cookieJar
+			override val httpClient=okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+				val html=if(verified) """<article class="nhv-library-card"><h3><a href="/cont/novel/">رواية</a></h3></article>""" else "<title>Just a moment...</title>"
+				okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+					.body(html.toResponseBody()).build()
+			}.build()
+			@Deprecated("Provide a base url")
+			override suspend fun evaluateJs(script:String):String?=error("Base URL required")
+			override suspend fun evaluateJs(baseUrl:String,script:String):String?=org.json.JSONObject.quote("<title>Just a moment...</title>")
+			override fun requestBrowserAction(parser:org.koitharu.kotatsu.parsers.MangaParser,url:String):Nothing {
+				browserUrl=url;throw VerificationRequested()
+			}
+			override fun getConfig(source:org.koitharu.kotatsu.parsers.model.MangaSource)=org.koitharu.kotatsu.parsers.MangaLoaderContextMock.getConfig(source)
+			override fun getDefaultUserAgent()=org.koitharu.kotatsu.parsers.network.UserAgents.CHROME_MOBILE
+			override fun redrawImageResponse(response:okhttp3.Response,redraw:(org.koitharu.kotatsu.parsers.bitmap.Bitmap)->org.koitharu.kotatsu.parsers.bitmap.Bitmap)=error("Unused")
+			override fun createBitmap(width:Int,height:Int):org.koitharu.kotatsu.parsers.bitmap.Bitmap=error("Unused")
+		}
+		val parser=Cenele(fixture)
+		try {
+			parser.getListPage(1,org.koitharu.kotatsu.parsers.model.SortOrder.UPDATED,org.koitharu.kotatsu.parsers.model.MangaListFilter())
+			org.junit.jupiter.api.Assertions.fail<Unit>("Challenge must request verification")
+		} catch(_:VerificationRequested) { }
+		assertTrue(fixture.browserUrl?.startsWith("https://cenele.com/cont/")==true)
+		fixture.verified=true
+		assertEquals(1,parser.getListPage(1,org.koitharu.kotatsu.parsers.model.SortOrder.UPDATED,org.koitharu.kotatsu.parsers.model.MangaListFilter()).size)
+	}
+	private class VerificationRequested:RuntimeException()
 	@Test fun usesTheDesktopProfileAcceptedByThePublicCatalogue() {
 		val parser = Cenele(org.koitharu.kotatsu.parsers.MangaLoaderContextMock)
 		val userAgent = parser.getRequestHeaders()["User-Agent"].orEmpty()
