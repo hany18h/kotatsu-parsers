@@ -43,9 +43,33 @@ import javax.crypto.spec.SecretKeySpec
 internal class MangaTekTest {
 
     @Test
-    fun proofMatchesTheOfficialReaderClientFromOctober18() {
-        assertEquals("90505f61b137206022bf71d832cc74ca921e3ee8e2157685c89486572014aca6",
+    fun proofMatchesTheOfficialReaderClientFromDecember2() {
+        assertEquals("a20946b77a9a868e1a777e89f9f0a78c5f7a3eb9622cea75ec48a58cea6458d8",
             MangaTek.computeUnlockProof("fixture-token", 123))
+    }
+
+    @Test
+    fun chapterRequiringTurnstileUsesVisibleVerificationAndKeepsItsUnlockSession() = runBlocking {
+        var visibleRequests = 0
+        val page = JSONObject().put("page_number", 1).put("overlays", JSONArray().put(JSONObject().put("text", "الفصل 14")))
+        val parser = MangaTek(fixtureContext(page, true, unlockChallenge = true, interactiveResult = {
+            visibleRequests++
+            JSONObject.quote("""{"token":"user-completed-verification"}""")
+        }))
+        assertTrue(parser.getPages(fixtureChapter()).last().url.startsWith("mangatek-overlay://"))
+        assertEquals(1, visibleRequests)
+    }
+
+    @Test
+    fun olderHostsReceiveTheBrowserActionInsteadOfASwallowedVerificationError() {
+        val parser = MangaTek(fixtureContext(JSONObject(), true, unlockChallenge = true))
+        assertThrows(BrowserRequested::class.java) { runBlocking { parser.getPages(fixtureChapter()) } }
+    }
+
+    @Test
+    fun cancellingVerificationCannotCacheATextFreeChapter() {
+        val parser = MangaTek(fixtureContext(JSONObject(), true, unlockChallenge = true, interactiveResult = { null }))
+        assertThrows(ContentUnavailableException::class.java) { runBlocking { parser.getPages(fixtureChapter()) } }
     }
 
     @Test
@@ -449,8 +473,10 @@ internal class MangaTekTest {
 
     private val catalogueHtml = "<main><div class='grid'><a class='manga-card' href='/manga/fixture'><h3>Fixture manga</h3><img src='/cover.webp'></a></div></main>"
 
-    private fun fixtureContext(page: JSONObject, unlockSuccess: Boolean, unlockCode: Int = 200, documentCode: Int = 200, browserHtml: String? = null, userAgent: String = MangaTek.USER_AGENT, documentHtml: String? = null, overlayVersion: Int = 0, browserResult: (suspend () -> String?)? = null, transportError: IOException? = null, apiImageCount: Int? = null, apiFirstForbidden: Boolean = false, forbidUnlock: Boolean = false): MangaLoaderContext {
+    private fun fixtureContext(page: JSONObject, unlockSuccess: Boolean, unlockCode: Int = 200, documentCode: Int = 200, browserHtml: String? = null, userAgent: String = MangaTek.USER_AGENT, documentHtml: String? = null, overlayVersion: Int = 0, browserResult: (suspend () -> String?)? = null, transportError: IOException? = null, apiImageCount: Int? = null, apiFirstForbidden: Boolean = false, forbidUnlock: Boolean = false, unlockChallenge: Boolean = false, interactiveResult: (suspend () -> String?)? = null): MangaLoaderContext {
         var pagesRequests = 0
+        var unlockRequests = 0
+        var challengedSession: String? = null
         val key = ByteArray(32) { it.toByte() }
         val iv = ByteArray(16) { (it + 10).toByte() }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -491,6 +517,18 @@ internal class MangaTekTest {
                     assertEquals("POST", request.method)
                     assertEquals("https://mangatek.com", request.header("Origin"))
                     assertEquals("https://mangatek.com/reader/fixture/1", request.header("Referer"))
+                    if (unlockChallenge) {
+                        val payload = JSONObject(okio.Buffer().also { request.body!!.writeTo(it) }.readUtf8())
+                        if (++unlockRequests == 1) {
+                            challengedSession = payload.getString("esid")
+                            return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                                .code(200).message("Challenge").body("""{"success":true,"needs_challenge":true,"pow_bits":0,"turnstile_required":true}""".toResponseBody("application/json".toMediaType())).build()
+                        }
+                        assertEquals(2, unlockRequests)
+                        assertEquals(challengedSession, payload.getString("esid"))
+                        assertEquals("user-completed-verification", payload.getString("turnstileToken"))
+                        assertEquals("fixture-token", payload.getString("token"))
+                    }
                     JSONObject().put("success", unlockSuccess).put("key", if (overlayVersion >= 3) "" else key.hex())
                         .put("ks", if (overlayVersion >= 3) "fixture-seed" else "").put("ev", overlayVersion)
                         .put("overlay", encrypted).put("overlay_page_offset", 1).toString()
@@ -501,6 +539,12 @@ internal class MangaTekTest {
             }.build()
             override fun getConfig(source: MangaSource) = MangaLoaderContextMock.getConfig(source)
             override fun getDefaultUserAgent() = userAgent
+            override suspend fun evaluateJsWithUserInteraction(parser: org.koitharu.kotatsu.parsers.MangaParser, baseUrl: String, script: String, headers: Map<String, String>): String? {
+                assertEquals("https://mangatek.com/reader/fixture/1", baseUrl)
+                assertEquals(userAgent, headers["User-Agent"])
+                assertTrue(script.contains("'turnstile'"))
+                return if (interactiveResult != null) interactiveResult() else super.evaluateJsWithUserInteraction(parser, baseUrl, script, headers)
+            }
             override suspend fun evaluateJs(script: String): String? = error("Unexpected WebView fallback")
             override suspend fun evaluateJs(baseUrl: String, script: String): String? = error("Unexpected WebView fallback")
             override suspend fun evaluateJs(baseUrl: String, script: String, headers: Map<String, String>): String? {

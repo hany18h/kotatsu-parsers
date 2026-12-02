@@ -445,9 +445,7 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
                     payload.put("nonce", nonce).put("pow", pow)
                 }
                 if (turnstileRequired) {
-                    val verification = runCatchingCancellable {
-                        requestReaderVerification(module(), chapterUrl)
-                    }.getOrNull()
+                    val verification = requestReaderVerification(module(), chapterUrl)
                     if (verification.isNullOrBlank()) {
                         throw ContentUnavailableException(
                             "MT2: chapter requires the site's own verification, which did not complete (turnstile_required=true)",
@@ -593,7 +591,7 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
             module, JSONObject().put("mode", "turnstile"), UUID.randomUUID().toString(),
         )
         val raw = withTimeoutOrNull(TURNSTILE_TIMEOUT_MS) {
-            loaderContext.evaluateJs(chapterUrl, script, siteHeaders(chapterUrl).toMap())
+            loaderContext.evaluateJsWithUserInteraction(this@MangaTek, chapterUrl, script, siteHeaders(chapterUrl).toMap())
         } ?: return null
         val result = decodeWebViewString(raw)?.let(::JSONObject) ?: return null
         return result.optString("token").takeIf { it.length >= 10 }
@@ -798,7 +796,7 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
         private const val READER_PAGES_URL = "https://api.mangatek.com/api/reader/pages"
         private const val INCOMPLETE_READER_MESSAGE = "لم يكتمل تحميل صور الفصل من مانجاتك. أعد المحاولة؛ لم يتم حفظ فصل ناقص."
         private const val OVERLAY_PAGE_SCHEME = "mangatek-overlay://render"
-        private const val READER_PROOF_SALT = "69e44f7fbc755230d61d205ab9cdb0a6fff5f7bf9209ce25"
+        private const val READER_PROOF_SALT = "e6087d64cdd66021e1f0b3abc694b5b61f049c6f6e5d7ef6"
 
         internal fun extractReaderImageUrls(document: Document, domain: String): List<String> = document
             .select("div.manga-page img[data-url], div.manga-page img[data-src], div.manga-page img[src]")

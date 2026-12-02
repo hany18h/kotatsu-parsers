@@ -374,11 +374,16 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         }.takeIf(String::isNotBlank)
             ?: throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
         val json = if (readerChapter) {
-            // Old stored chapters use /reader/<seriesId>; the site no longer serves that route.
-            if (path.removePrefix("/reader/").split('/').size < 3) {
-                throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
-            }
-            val url = "https://$domain$path?release=$releaseId"
+            // Upgrade saved /reader/<seriesId> links to the public reader's
+            // current route before opening the browser, retaining the release.
+            val readerPath = if (path.removePrefix("/reader/").split('/').size == 1) {
+                val seriesId = path.substringAfterLast('/')
+                val series = getApiJson("https://$domain/api/series/$seriesId")
+                val slug = series.optString("slug").nullIfEmpty() ?: slugify(series.getString("title"))
+                val number = if (chapter.number % 1f == 0f) chapter.number.toInt().toString() else chapter.number.toString()
+                "/reader/$seriesId/$slug/$number"
+            } else path
+            val url = "https://$domain$readerPath?release=$releaseId"
             val requestId = UUID.randomUUID().toString().replace("-", "")
             DilarWebClient.parseCapturedResult(
                 loaderContext.evaluateJsAtDocumentStart(
@@ -860,6 +865,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
               }
             })()
             """.trimIndent(),
+            apiHeaders().toMap(),
         )?.trim()?.takeIf { it != "null" } ?: return null
         return runCatching { JSONObject("{\"value\":$result}").optString("value").nullIfEmpty() }
             .getOrNull()
@@ -941,13 +947,22 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
     }
 
     private suspend fun <T> withDilarTokenRetry(block: suspend (String) -> T): T {
-        val token = getClientToken()
         return try {
-            block(token)
-        } catch (error: HttpStatusException) {
-            if (!requiresClientReenrollment(error.statusCode)) throw error
+            val token = getClientToken()
+            try {
+                block(token)
+            } catch (error: HttpStatusException) {
+                if (!requiresClientReenrollment(error.statusCode)) throw error
+                cachedClientToken = null
+                block(getClientToken())
+            }
+        } catch (error: IOException) {
+            if (!error.isCloudFlareBlocked()) throw error
+            // Enrollment and free-pass requests can be rejected before the
+            // chapter fallback runs. Let the user establish the site's real
+            // browser credential, then retry using that shared storage.
             cachedClientToken = null
-            block(getClientToken())
+            loaderContext.requestBrowserAction(this, "https://$domain/")
         }
     }
 

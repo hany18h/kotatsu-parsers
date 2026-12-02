@@ -56,6 +56,14 @@ public abstract class MangaLoaderContext {
 		headers: Map<String, String>,
 	): String? = evaluateJs(baseUrl, script)
 
+	/** Run a site's verification script in a visible, cancellable browser surface. */
+	public open suspend fun evaluateJsWithUserInteraction(
+		parser: MangaParser,
+		baseUrl: String,
+		script: String,
+		headers: Map<String, String>,
+	): String? = requestBrowserAction(parser, baseUrl)
+
 	/** Execute [documentStartScript] before the page's own JavaScript, then poll [script] for a result. */
 	public open suspend fun evaluateJsAtDocumentStart(
 		baseUrl: String,

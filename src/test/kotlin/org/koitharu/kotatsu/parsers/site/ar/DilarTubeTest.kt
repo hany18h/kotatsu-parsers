@@ -223,17 +223,60 @@ internal class DilarTubeTest {
 	}
 
 	@Test
+	fun blockedEnrollmentOpensThePublicSiteAndCanRetryWithItsCredential() = runBlocking {
+		var verified = false
+		var browserActions = 0
+		val delegate = CloudFlareBlockedDilarContext()
+		val context = object : MangaLoaderContext() {
+			override val cookieJar = delegate.cookieJar
+			override val httpClient = delegate.httpClient
+			override fun getConfig(source: MangaSource) = delegate.getConfig(source)
+			override fun getDefaultUserAgent() = delegate.getDefaultUserAgent()
+			override suspend fun evaluateJs(script: String): String? = error("Base URL required")
+			override suspend fun evaluateJs(baseUrl: String, script: String): String? = error("Headers required")
+			override suspend fun evaluateJs(baseUrl: String, script: String, headers: Map<String, String>): String? =
+				if (!verified && script.contains("dilar.client.credential")) JSONObject.quote("__missing__")
+				else delegate.evaluateJs(baseUrl, script, headers)
+			override fun requestBrowserAction(parser: org.koitharu.kotatsu.parsers.MangaParser, url: String): Nothing {
+				assertEquals("https://dilar.tube/", url)
+				browserActions++
+				throw BrowserRequested()
+			}
+			override fun redrawImageResponse(response: Response, redraw: (Bitmap) -> Bitmap) = error("Unused")
+			override fun createBitmap(width: Int, height: Int): Bitmap = error("Unused")
+		}
+		val parser = DilarTube(context)
+		val chapter = MangaChapter(id = 1L, title = "Test", number = 1f, volume = 0, url = "/api/chapters/123",
+			uploadDate = 0L, source = MangaParserSource.DILARTUBE, scanlator = null, branch = null)
+		assertThrows(BrowserRequested::class.java) { runBlocking { parser.getPages(chapter) } }
+		verified = true
+		assertEquals(1, parser.getPages(chapter).size)
+		assertEquals(1, browserActions)
+	}
+
+	private class BrowserRequested : RuntimeException()
+
+	@Test
+	fun upgradesSavedReaderLinksAndKeepsTheSelectedRelease() = runBlocking {
+		val context = ReaderCaptureDilarContext()
+		val chapter = MangaChapter(id = 1L, title = "Test", number = 14f, volume = 0, url = "/reader/456?release=123",
+			uploadDate = 0L, source = MangaParserSource.DILARTUBE, scanlator = null, branch = null)
+		assertEquals(2, DilarTube(context).getPages(chapter).size)
+		assertEquals("https://dilar.tube/reader/456/test/14?release=123", context.readerUrl)
+	}
+
+	@Test
 	fun capturesCurrentReaderPagesFromDocumentStart() = runBlocking {
 		val context = ReaderCaptureDilarContext()
 		val parser = DilarTube(context)
 		val chapter = MangaChapter(
-			id = 1L, title = "Test", number = 1f, volume = 0, url = "/reader/456?release=123",
+			id = 1L, title = "Test", number = 1f, volume = 0, url = "/reader/456/test/1?release=123",
 			uploadDate = 0L, scanlator = null, branch = null, source = MangaParserSource.DILARTUBE,
 		)
 
 		val pages = parser.getPages(chapter)
 
-		assertEquals("https://dilar.tube/reader/456?release=123", context.readerUrl)
+		assertEquals("https://dilar.tube/reader/456/test/1?release=123", context.readerUrl)
 		assertTrue(context.captureScript.contains("Response.prototype.json"))
 		assertEquals(
 			listOf(
@@ -386,7 +429,15 @@ internal class DilarTubeTest {
 		var readerUrl: String? = null
 		var captureScript = ""
 		override val cookieJar = MangaLoaderContextMock.cookieJar
-		override val httpClient = OkHttpClient()
+		override val httpClient = OkHttpClient.Builder().addInterceptor { chain ->
+			val body = when (chain.request().url.encodedPath) {
+				"/api/enroll" -> """{"token":"fixture"}"""
+				"/api/series/456" -> """{"title":"Test","slug":"test"}"""
+				else -> error("Unexpected fixture request")
+			}
+			Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+				.body(body.toResponseBody()).build()
+		}.build()
 		@Deprecated("Provide a base url")
 		override suspend fun evaluateJs(script: String): String? = error("Base URL is required")
 		override suspend fun evaluateJs(baseUrl: String, script: String): String? = evaluateJs(baseUrl, script, emptyMap())
