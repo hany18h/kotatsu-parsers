@@ -275,9 +275,17 @@ internal open class GalaxyNovels(
 		}
 		webViewResult.getOrNull()?.takeIf { isReadyDocument(it, readySelector) }?.let { return it }
 
+		if (directResult.getOrNull()?.let { isBlockedDocument(it) } == true ||
+			webViewResult.getOrNull()?.let { isBlockedDocument(it) } == true || isProtectionError(directResult.exceptionOrNull())) {
+			loaderContext.requestBrowserAction(this, url)
+		}
 		directResult.exceptionOrNull()?.let { throw it }
 		webViewResult.exceptionOrNull()?.let { throw it }
 		error("Galaxy returned no readable document")
+	}
+
+	private fun isProtectionError(error: Throwable?): Boolean = generateSequence(error) { it.cause }.any {
+		(it as? org.jsoup.HttpStatusException)?.statusCode == 403 || it.javaClass.simpleName.startsWith("CloudFlare")
 	}
 
 	internal fun isBlockedDocument(document: Document): Boolean {
@@ -324,6 +332,10 @@ internal open class GalaxyNovels(
 				return sanitizeChapterContent(content, requestUrl)
 			}
 		}
+		if (directResult.getOrNull()?.first?.let { isBlockedDocument(it) } == true ||
+			webViewResult.getOrNull()?.let { isBlockedDocument(it) } == true || isProtectionError(directResult.exceptionOrNull())) {
+			loaderContext.requestBrowserAction(this, requestUrl)
+		}
 		directResult.exceptionOrNull()?.let { throw it }
 		webViewResult.exceptionOrNull()?.let { throw it }
 		return null
@@ -340,6 +352,7 @@ internal open class GalaxyNovels(
 			chapterUrl,
 			"""
 			(function() {
+			  if (document.querySelector('#cf-error-details') || /Attention Required/i.test(document.title)) return document.documentElement.outerHTML;
 			  var content = document.querySelector('$CHAPTER_CONTENT_SELECTOR');
 			  return content ? content.outerHTML : null;
 			})()
@@ -358,6 +371,7 @@ internal open class GalaxyNovels(
 			"""
 			(function() {
 			  if (document.readyState === 'loading') return null;
+			  if (document.querySelector('#cf-error-details') || /Attention Required/i.test(document.title)) return document.documentElement.outerHTML;
 			  if (!document.querySelector(${JSONObject.quote(readySelector)}) &&
 			      !(${JSONObject.quote(emptySelector)} && document.querySelector(${JSONObject.quote(emptySelector)}))) return null;
 			  var root = document.documentElement;

@@ -338,6 +338,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 				"""
 				(function() {
 				  if (document.readyState === 'loading') return null;
+				  if (document.querySelector('#cf-error-details') || /Attention Required/i.test(document.title)) return document.documentElement.outerHTML;
 				  if (!document.querySelector($quotedSelector) &&
 				      !(${JSONObject.quote(emptySelector)} && document.querySelector(${JSONObject.quote(emptySelector)}))) return null;
 				  return document.documentElement ? document.documentElement.outerHTML : null;

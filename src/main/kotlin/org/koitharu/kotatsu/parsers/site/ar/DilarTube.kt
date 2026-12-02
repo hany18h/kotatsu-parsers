@@ -5,7 +5,6 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
 import org.json.JSONArray
@@ -273,7 +272,10 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
 
     private suspend fun getChapters(seriesId: String, slug: String): List<MangaChapter> {
         val url = "https://$domain/api/series/$seriesId/chapters"
-        val response = getApiJson(url)
+        return parseChapterList(getApiJson(url), seriesId, slug)
+    }
+
+    internal fun parseChapterList(response: JSONObject, seriesId: String, slug: String): List<MangaChapter> {
         val chaptersJson = response.getJSONArray("chapters")
         val chapters = mutableListOf<MangaChapter>()
 
@@ -284,8 +286,10 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             val releases = item.optJSONArray("releases") ?: continue
             if (releases.length() == 0) continue
 
-            val release = releases.getJSONObject(0)
-            val releaseId = release.getString("id")
+            for (releaseIndex in 0 until releases.length()) {
+            val release = releases.optJSONObject(releaseIndex) ?: continue
+            val releaseId = (release.opt("id") as? String ?: release.opt("id")?.takeIf { it is Number }?.toString())
+                ?.takeIf(String::isNotBlank) ?: continue
             
             val chapterNum = item.optString("chapter").toFloatOrNull() ?: 0f
             val volNum = item.optString("volume").toIntOrNull() ?: 0
@@ -314,12 +318,13 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
                     url = "/reader/$seriesId/$slug/$chapterSegment?release=$releaseId",
                     uploadDate = date,
                     source = source,
-                    scanlator = null,
+                    scanlator = release.optString("team_name").nullIfEmpty(),
                     branch = null
                 )
             )
+            }
         }
-        return chapters.reversed()
+        return chapters.distinctBy(MangaChapter::id).reversed()
     }
 
     override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
@@ -331,12 +336,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             chapter.url.substringAfterLast('/')
         }.takeIf(String::isNotBlank)
             ?: throw ContentUnavailableException("Refresh Dilar's chapter list to open this chapter in the current reader")
-        // The public reader may redirect to a shortener even when the authenticated
-        // chapter response already contains usable image assets. Ask the chapter
-        // endpoint first; a withheld response still follows the site's normal flow.
-        val direct = if (readerChapter) runCatchingCancellable { withTimeoutOrNull(10_000) { loadChapterJson(releaseId) } }
-            .getOrNull()?.takeIf(::hasUsableDirectPages) else null
-        val json = direct ?: if (readerChapter) {
+        val json = if (readerChapter) {
             // Upgrade saved /reader/<seriesId> links to the public reader's
             // current route before opening the browser, retaining the release.
             val readerPath = if (path.removePrefix("/reader/").split('/').size == 1) {
@@ -823,7 +823,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
     )
 
     private suspend fun readClientToken(): String? {
-        val result = loaderContext.evaluateJs(
+        val result = loaderContext.evaluateJsInEmptyDocument(
             "https://$domain/",
             """
             (function() {

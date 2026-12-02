@@ -25,8 +25,15 @@ import java.io.IOException
 import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
+	@Test fun keepsProtectedAndAlternativeReleasesInTheChapterList() {
+		val parser=DilarTube(MangaLoaderContextMock)
+		val chapters=parser.parseChapterList(JSONObject("""{"chapters":[{"chapter":"26","releases":[{"id":"free","team_name":"A"},{"id":"protected","has_rev_link":true,"team_name":"B"}]}]}"""),"13409","title")
+		assertEquals(2,chapters.size)
+		assertTrue(chapters.any { it.url.endsWith("release=protected") })
+		assertTrue(chapters.all { it.number==26f })
+	}
 	@Test
-	fun readerLinksUseAvailableChapterAssetsWithoutOpeningTheReaderOrShortener()=runBlocking {
+	fun legacyChapterAssetsDoNotNavigateToTheReaderOrShortener()=runBlocking {
 		val fixture=object:MangaLoaderContext() {
 			override val cookieJar=MangaLoaderContextMock.cookieJar
 			var chapterRequests=0
@@ -50,7 +57,7 @@ internal class DilarTubeTest {
 			override fun createBitmap(width:Int,height:Int):Bitmap=error("Not used")
 		}
 		val parser=DilarTube(fixture)
-		val chapter=MangaChapter(id=123,title="Reader",number=26f,volume=0,url="/reader/13409/title/26?release=123",scanlator=null,uploadDate=0,branch=null,source=MangaParserSource.DILARTUBE)
+		val chapter=MangaChapter(id=123,title="Reader",number=26f,volume=0,url="/api/chapters/123",scanlator=null,uploadDate=0,branch=null,source=MangaParserSource.DILARTUBE)
 		val pages=parser.getPages(chapter)
 		assertEquals(2,pages.size)
 		assertEquals("https://dilar.tube/uploads/releases/team/series/hq/1.webp?t=issued-media",pages.first().url)
