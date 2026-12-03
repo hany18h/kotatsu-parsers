@@ -24,7 +24,8 @@ internal object DilarWebClient {
             if (id != null) {
               release = {
                 storage_key: result.storage_key || (release && release.storage_key),
-                media_token: result.media_token || (release && release.media_token)
+                media_token: result.media_token || (release && release.media_token),
+                init_team_id: result.init_team_id || (result.teams && result.teams[0] && result.teams[0].id) || (release && release.init_team_id)
               };
               if (release.storage_key) window[key + '_storageKey'] = release.storage_key;
             } else if (!release || !result.storage_key || result.storage_key !== release.storage_key) {
@@ -35,10 +36,11 @@ internal object DilarWebClient {
             // reader supplies its supported fallback URLs separately.
             if (result.assets_enc || result.scheme2 || (result.scheme && result.scheme.id === 2)) return;
             if (release && storageKey && Array.isArray(result.pages) && result.pages.length &&
-                result.pages.every(function(page) { return page && typeof page.url === 'string' && page.url && !page.scramble; })) {
+                result.pages.every(function(page) { return page && typeof page.url === 'string' && page.url && !page.scramble && !page.s2; })) {
               const payload = JSON.stringify({
                 storage_key: storageKey,
                 media_token: result.media_token || release.media_token,
+                init_team_id: release.init_team_id,
                 pages: result.pages
               });
               try { window.top[key] = payload; } catch (_) { window[key] = payload; }

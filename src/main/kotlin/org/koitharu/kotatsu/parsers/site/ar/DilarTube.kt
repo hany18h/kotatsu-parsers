@@ -444,7 +444,8 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         val pages = response.optJSONArray("pages") ?: return false
         return pages.length() > 0 && (0 until pages.length()).all {
             val page = pages.optJSONObject(it)
-            page != null && (page.opt("url") as? String)?.isNotBlank() == true && page.optJSONObject("scramble") == null
+            page != null && (page.opt("url") as? String)?.isNotBlank() == true &&
+                page.optJSONObject("scramble") == null && page.optJSONObject("s2") == null
         }
     }
 

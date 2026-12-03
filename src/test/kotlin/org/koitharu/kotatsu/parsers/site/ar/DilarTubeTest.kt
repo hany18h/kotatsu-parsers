@@ -25,6 +25,31 @@ import java.io.IOException
 import com.koushikdutta.quack.QuackContext
 
 internal class DilarTubeTest {
+	@Test fun capturePreservesTheTeamRequiredByAShortStorageKey() {
+		for (team in listOf("\"init_team_id\":\"team\"", "\"teams\":[{\"id\":\"team\"}]")) {
+			QuackContext.create().use { js ->
+				js.evaluate("globalThis.window=globalThis;window.top=window;")
+				js.evaluate(DilarWebClient.buildReaderCaptureScript("wanted", "team"))
+				val response = """{"id":"wanted","storage_key":"folder",$team,"pages":[{"url":"01.webp"}]}"""
+				js.evaluate("JSON.parse(${JSONObject.quote(response)})")
+				val result = JSONObject(js.evaluate("window.__dilarPages_team").toString())
+				assertEquals("team", result.getString("init_team_id"))
+				assertEquals("folder", result.getString("storage_key"))
+			}
+		}
+	}
+
+	@Test fun perPageScheme2MetadataCannotBeReturnedAsAnOrdinaryImage() {
+		val response = """{"id":"wanted","storage_key":"team/folder","pages":[{"url":"01.webp","s2":{"c":4,"r":4,"tw":100,"th":100,"n":16}}]}"""
+		QuackContext.create().use { js ->
+			js.evaluate("globalThis.window=globalThis;window.top=window;")
+			js.evaluate(DilarWebClient.buildReaderCaptureScript("wanted", "tiles"))
+			js.evaluate("JSON.parse(${JSONObject.quote(response)})")
+			assertEquals(null, js.evaluate("window.__dilarPages_tiles || null"))
+		}
+		assertFalse(DilarTube(MangaLoaderContextMock).hasUsableDirectPages(JSONObject(response)))
+	}
+
 	@Test fun chapterCaptureNeverReplacesTheRequestedReleaseWithAPrefetchedNeighbour() {
 		QuackContext.create().use { js ->
 			js.evaluate("globalThis.window=globalThis;window.top=window;")
