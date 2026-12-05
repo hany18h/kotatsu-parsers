@@ -187,21 +187,24 @@ internal class DilarTubeTest {
 	}
 
 	@Test
-	fun canvasReaderReturnsAllFallbackPagesImmediatelyAndPreservesOrder() {
+	fun canvasReaderUsesTheActualSourceAndItsAuthorizedTileOrder() {
 		QuackContext.create().use { js ->
 			js.evaluate("""
 				globalThis.window=globalThis;
 				globalThis.location={href:'https://dilar.tube/reader/456/test/1',origin:'https://dilar.tube'};
 				globalThis.URL=class {constructor(raw){this.href=raw.indexOf('https:')===0?raw:'https://dilar.tube'+raw;this.protocol='https:';this.origin=this.href.split('/').slice(0,3).join('/');this.pathname='/'+this.href.split('/').slice(3).join('/');}};
-				const pages=Array.from({length:38},(_,i)=>({src:'/uploads/releases/team/series/sq/'+i+'.webp',fallbackSrc:'/uploads/releases/team/series/hq/'+i+'.webp',scramble:{c:4,r:4}}));
-				const canvas={};canvas['__reactFiber'+'${'$'}fixture']={memoizedProps:{},return:{memoizedProps:{pages:pages},return:null}};
+				const pages=Array.from({length:38},(_,i)=>({src:'/uploads/releases/team/series/sq/'+i+'.webp',fallbackSrc:'/uploads/releases/team/series/hq/'+i+'.webp',filename:i+'.webp',scramble:{c:4,r:4,tw:10,th:10}}));
+				const canvas={};canvas['__reactFiber'+'${'$'}fixture']={memoizedProps:{},return:{memoizedProps:{pages:pages,scheme2Key:{orderFor:()=>Promise.resolve(Array.from({length:16},(_,i)=>15-i))}},return:null}};
 				globalThis.document={querySelectorAll:()=>[canvas]};
 			""".trimIndent())
-			val result = js.evaluate(DilarWebClient.buildReaderPollScript("canvas-fixture")) as String
+			val script = DilarWebClient.buildReaderPollScript("canvas-fixture")
+			assertEquals(null, js.evaluate(script))
+			val result = js.evaluate(script) as String
 			val pages = JSONObject(result).getJSONArray("pages")
 			assertEquals(38, pages.length())
-			assertEquals("https://dilar.tube/uploads/releases/team/series/hq/0.webp", pages.getJSONObject(0).getString("url"))
-			assertEquals("https://dilar.tube/uploads/releases/team/series/hq/37.webp", pages.getJSONObject(37).getString("url"))
+			assertEquals(15, pages.getJSONObject(0).getJSONObject("tiles").getJSONArray("order").getInt(0))
+			assertEquals("https://dilar.tube/uploads/releases/team/series/sq/0.webp", pages.getJSONObject(0).getString("url"))
+			assertEquals("https://dilar.tube/uploads/releases/team/series/sq/37.webp", pages.getJSONObject(37).getString("url"))
 		}
 	}
 

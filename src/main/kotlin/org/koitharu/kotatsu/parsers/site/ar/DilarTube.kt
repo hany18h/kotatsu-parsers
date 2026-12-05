@@ -116,11 +116,18 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
      * or navigate to the image and download it a second time with fetch().
      */
     override fun intercept(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
-        val request = chain.request()
-        val isReleaseImage = request.url.host == domain && request.url.encodedPath.startsWith("/uploads/releases/")
-        val url = request.url.toString()
+        val original = chain.request()
+        val isReleaseImage = original.url.host == domain && original.url.encodedPath.startsWith("/uploads/releases/")
+        val tiles = if (isReleaseImage) DilarPageTiles.fromUrl(original.url) else null
+        // Byte offsets of a rendered image do not address the scrambled source.
+        val request = if (tiles != null) original.newBuilder().removeHeader("Range").removeHeader("If-Range").build() else original
+        val url = request.url.newBuilder().fragment(null).build().toString()
         val response = chain.proceed(request)
-        if (!isReleaseImage || (response.code != 403 && response.code != 503)) return response
+        if (!isReleaseImage || (response.code != 403 && response.code != 503)) {
+            return if (response.isSuccessful && tiles != null) {
+                loaderContext.redrawImageResponse(response) { tiles.redraw(loaderContext, it) }
+            } else response
+        }
         // Retain the rejection for the host without repeating the blocked request.
         val rejected = response.newBuilder().removeHeader("Content-Length")
             .body(response.peekBody(64 * 1024)).build()
@@ -136,7 +143,8 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         }
         if (image == null) return rejected
         rejected.close()
-        return buildImageResponse(request, image)
+        val restored = buildImageResponse(request, image)
+        return if (tiles != null) loaderContext.redrawImageResponse(restored) { tiles.redraw(loaderContext, it) } else restored
     }
 
     private fun buildImageResponse(request: okhttp3.Request, image: Pair<String, ByteArray>): okhttp3.Response =
@@ -160,6 +168,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         val dataUrl = out.optString(url).nullIfEmpty() ?: return null
         if (!dataUrl.startsWith("data:")) return null
         val mime = dataUrl.substringBefore(',').removePrefix("data:").substringBefore(';').ifBlank { "image/webp" }
+        if (!mime.startsWith("image/")) return null
         return mime to loaderContext.decodeBase64(dataUrl.substringAfter(','))
     }
 
@@ -407,14 +416,14 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             }
 
             val authorizedUrl = if (mediaToken != null && fullUrl.startsWith("https://$domain/uploads/releases/")) {
-                fullUrl.toHttpUrl().newBuilder().addQueryParameter("t", mediaToken).build().toString()
+                fullUrl.toHttpUrl().newBuilder().setQueryParameter("t", mediaToken).build().toString()
             } else {
                 fullUrl
             }
 
             MangaPage(
                 id = generateUid("$id-$i"),
-                url = authorizedUrl,
+                url = page.optJSONObject("tiles")?.let { DilarPageTiles.attach(authorizedUrl.toHttpUrl(), it).toString() } ?: authorizedUrl,
                 preview = null,
                 source = source
             )

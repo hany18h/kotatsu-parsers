@@ -16,9 +16,10 @@ import org.koitharu.kotatsu.parsers.util.*
 import java.text.SimpleDateFormat
 import java.util.*
 
-@MangaSourceParser("TEAMX", "TeamX", "ar")
-internal class TeamX(context: MangaLoaderContext) :
-	PagedMangaParser(context, MangaParserSource.TEAMX, 10) {
+// Keep the source ID stable so saved library entries and settings survive the domain move.
+@MangaSourceParser("TEAMXNOVEL", "Team X", "ar")
+internal class TeamXNovel(context: MangaLoaderContext) :
+	PagedMangaParser(context, MangaParserSource.TEAMXNOVEL, 10) {
 
 	override val availableSortOrders: Set<SortOrder> = EnumSet.of(SortOrder.UPDATED, SortOrder.POPULARITY)
 

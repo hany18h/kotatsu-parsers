@@ -86,8 +86,7 @@ internal object DilarWebClient {
             }
             // The reader renders protected pages as canvases. Its parent React
             // component already holds the complete ordered page list, including
-            // the ordinary-image fallback used by the site's own reader.
-            // Read those public rendered props rather than waiting for img/src
+            // its actual canvas source and decoder. Read those rendered props rather than waiting for img/src
             // nodes that will never exist or scrolling through every canvas.
             const releaseUrl = function(raw) {
               if (typeof raw !== 'string' || !raw) return null;
@@ -107,13 +106,31 @@ internal object DilarWebClient {
                 if (!props || !Array.isArray(props.pages) || !props.pages.length) continue;
                 const pages = props.pages.map(function(page, index) {
                   if (!page || typeof page !== 'object') return null;
-                  // A scrambled source must never be returned as an ordinary
-                  // image. fallbackSrc is what the reader renders without its
-                  // optional canvas decoder.
-                  const url = releaseUrl(page.fallbackSrc || (!page.scramble && page.src));
+                  const url = releaseUrl(page.scramble ? page.src : (page.fallbackSrc || page.src));
                   return url ? {url: url, order: index} : null;
                 });
                 if (pages.every(function(page) { return page !== null; })) {
+                  if (props.pages.some(function(page) { return !!page.scramble; })) {
+                    // hq/fallbackSrc may be denied while the real canvas source is
+                    // available. Use the same tile order as the authorized reader.
+                    // No image downloads or decoder keys are returned here.
+                    if (!props.scheme2Key || typeof props.scheme2Key.orderFor !== 'function') continue;
+                    const signature = pages.map(function(page) { return page.url; }).join('|');
+                    let pending = window[key + '_tiles'];
+                    if (!pending || pending.signature !== signature) {
+                      pending = window[key + '_tiles'] = {signature: signature, result: null};
+                      Promise.all(props.pages.map(function(page, index) {
+                        if (!page.scramble) return Promise.resolve(pages[index]);
+                        return Promise.resolve(props.scheme2Key.orderFor(page.filename, page.scramble)).then(function(order) {
+                          const s = page.scramble;
+                          if (!Array.isArray(order) || order.length !== s.c * s.r) throw new Error('Invalid tile order');
+                          return {url: pages[index].url, order: index, tiles: {c:s.c, r:s.r, tw:s.tw, th:s.th, order:order}};
+                        });
+                      })).then(function(result) { pending.result = JSON.stringify({pages: result}); })
+                        .catch(function() { pending.result = JSON.stringify({error:'unsupported_page_layout'}); });
+                    }
+                    return pending.result;
+                  }
                   return JSON.stringify({pages: pages});
                 }
               }
@@ -173,7 +190,7 @@ internal object DilarWebClient {
     """.trimIndent()
 
     /**
-     * Runs on the first image URL opened in the hidden browser: fetch every listed image with the
+     * Runs in an empty same-origin browser document: fetch every listed image with the
      * browser's own network stack and cookies (4 at a time) and hand them back as data URLs keyed
      * by URL. Polled until done.
      */
