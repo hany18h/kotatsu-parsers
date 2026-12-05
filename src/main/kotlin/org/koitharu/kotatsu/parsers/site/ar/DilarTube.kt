@@ -107,7 +107,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         return emptyList()
     }
 
-    private val browserFetchLock = kotlinx.coroutines.sync.Mutex()
+    private val browserImages = RequestedImageBatcher<Pair<String, ByteArray>>(fetch = ::fetchImagesThroughBrowser)
 
     /**
      * Cloudflare can refuse OkHttp's network fingerprint on the image host even with the page's
@@ -134,9 +134,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         response.close()
         val image = try {
             kotlinx.coroutines.runBlocking {
-                browserFetchLock.withLock {
-                    fetchImageThroughBrowser(url)
-                }
+                browserImages.get(url)
             }
         } catch (e: Exception) {
             null
@@ -157,19 +155,24 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
             .body(image.second.toResponseBody(image.first.toMediaTypeOrNull()))
             .build()
 
-    private suspend fun fetchImageThroughBrowser(url: String): Pair<String, ByteArray>? {
+    private suspend fun fetchImagesThroughBrowser(urls: List<String>): Map<String, Pair<String, ByteArray>> {
         val raw = loaderContext.evaluateJsInEmptyDocument(
             "https://$domain/",
-            DilarWebClient.buildImageBatchScript(listOf(url)),
+            DilarWebClient.buildImageBatchScript(urls),
             apiHeaders().toMap(),
-        )?.takeIf { it.isNotBlank() && it != "null" } ?: return null
+        )?.takeIf { it.isNotBlank() && it != "null" } ?: return emptyMap()
         val value = JSONObject("{\"value\":$raw}").getString("value")
         val out = JSONObject(value)
-        val dataUrl = out.optString(url).nullIfEmpty() ?: return null
-        if (!dataUrl.startsWith("data:")) return null
-        val mime = dataUrl.substringBefore(',').removePrefix("data:").substringBefore(';').ifBlank { "image/webp" }
-        if (!mime.startsWith("image/")) return null
-        return mime to loaderContext.decodeBase64(dataUrl.substringAfter(','))
+        return buildMap {
+            for (url in urls) {
+                val dataUrl = out.optString(url).nullIfEmpty() ?: continue
+                if (!dataUrl.startsWith("data:")) continue
+                val mime = dataUrl.substringBefore(',').removePrefix("data:").substringBefore(';')
+                if (!mime.startsWith("image/")) continue
+                runCatching { loaderContext.decodeBase64(dataUrl.substringAfter(',')) }.getOrNull()
+                    ?.let { put(url, mime to it) }
+            }
+        }
     }
 
     private fun slugify(title: String): String = title.lowercase(Locale.ROOT)

@@ -25,4 +25,4 @@ jobs:
             run: ./gradlew compileKotlin
 
         -   name: Test updated Arabic parsers
-            run: ./gradlew test --tests org.koitharu.kotatsu.parsers.site.ar.KawaiiMangaTest --tests org.koitharu.kotatsu.parsers.site.ar.MangaDarTest --tests org.koitharu.kotatsu.parsers.site.ar.KolNovelCurrentMarkupTest --tests org.koitharu.kotatsu.parsers.site.ar.DilarTubeTest --tests org.koitharu.kotatsu.parsers.site.ar.DilarPageTilesTest --tests org.koitharu.kotatsu.parsers.site.ar.TeamXNovelTest --tests org.koitharu.kotatsu.parsers.site.ar.MangaTekTest
+            run: ./gradlew test --tests org.koitharu.kotatsu.parsers.site.ar.KawaiiMangaTest --tests org.koitharu.kotatsu.parsers.site.ar.MangaDarTest --tests org.koitharu.kotatsu.parsers.site.ar.KolNovelCurrentMarkupTest --tests org.koitharu.kotatsu.parsers.site.ar.DilarTubeTest --tests org.koitharu.kotatsu.parsers.site.ar.DilarPageTilesTest --tests org.koitharu.kotatsu.parsers.site.ar.RequestedImageBatcherTest --tests org.koitharu.kotatsu.parsers.site.ar.TeamXNovelTest --tests org.koitharu.kotatsu.parsers.site.ar.MangaTekTest
