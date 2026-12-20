@@ -137,6 +137,12 @@ internal class SkyWorldTL(loader: MangaLoaderContext) :
 			}
 			endLine()
 		}
+		// Some books use divs for whole paragraphs and empty divs as spacing.
+		// Only promote leaves when there is no mixed prose on their ancestors.
+		val divisions = body.select("div").filter { it !== body }
+		if (body.ownText().isBlank() && divisions.none { it.ownText().isNotBlank() && it.children().any(Element::isBlock) }) {
+			divisions.filter { it.hasText() && it.children().none(Element::isBlock) }.forEach { it.tagName("p") }
+		}
 		require(body.text().isNotBlank()) { "نص الفصل فارغ" }
 		return NovelChapterContent("<article dir=\"rtl\">${body.html()}</article>")
 	}

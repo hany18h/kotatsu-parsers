@@ -25,4 +25,19 @@ class CoffeeMangaTest {
 		doc.body().append("""<script>window.pages=["/img/a","/img/b"];</script>""")
 		assertEquals(listOf("a", "b"), parser.pages(doc).map { it.url.substringAfterLast('/') })
 	}
+
+	@Test fun ignoresPaidAndUnrelatedChapterRows() {
+		val rows = org.json.JSONObject("""{"chapters":[
+			{"url":"/manga/a/chapter-1/","number":"1","access":"free","locked":false},
+			{"url":"/manga/a/chapter-2/","number":"2","locked":true},
+			{"url":"/manga/b/chapter-1/","number":"1","access":"free","locked":false}
+		]}""")
+		assertEquals(1f, parser.chapterRows(rows, "/manga/a/").single().number)
+	}
+
+	@Test fun rejectsIncompleteDuplicatesAndExternalImages() {
+		assertThrows(IOException::class.java) { parser.orderedPages(2, listOf("/img/a", "/img/a")) }
+		assertThrows(IOException::class.java) { parser.orderedPages(1, listOf("https://example.org/img/a")) }
+		assertEquals(2, parser.orderedPages(2, listOf("/img/a", "/img/b")).size)
+	}
 }

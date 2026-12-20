@@ -50,4 +50,11 @@ internal class SkyWorldTLTest {
 		"""))
 		assertEquals(listOf("أول", "ثان", "ثالث", "رابع", "آخر"), Jsoup.parse(text.html).select("p").eachText())
 	}
+
+	@Test fun nestedDivParagraphsAndSpacerRows() {
+		val text = parser.parseText(Jsoup.parse("""
+			<div id="nsw-text-body"><div><div>بداية</div><div><br></div><div><b>نهاية</b></div></div></div>
+		"""))
+		assertEquals(listOf("بداية", "نهاية"), Jsoup.parse(text.html).select("p").eachText())
+	}
 }
