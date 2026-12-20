@@ -190,7 +190,9 @@ internal class Anime3rb(context: MangaLoaderContext) : PagedMangaParser(
 				)
 			}
 		}
-		return result.distinctBy(AnimeStream::url)
+		// The /download/ routes can return an HTML login page. Prefer the
+		// actual player media while retaining download routes as fallbacks.
+		return result.distinctBy(AnimeStream::url).sortedBy { "/download/" in it.url }
 	}
 
 	private fun parseTitleCard(element: Element): Manga? {

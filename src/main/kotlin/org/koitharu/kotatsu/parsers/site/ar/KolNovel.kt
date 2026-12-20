@@ -79,10 +79,14 @@ internal class KolNovel(context: MangaLoaderContext) :
 			}
 		}
 		val doc = webClient.httpGet(url).parseHtml()
-		val articles = doc.select("article.kol-series-archive__item")
+		return parseListing(doc)
+	}
+
+	internal fun parseListing(doc: Document): List<Manga> {
+		val articles = doc.select("article.kol-search__item, article.kol-series-archive__item")
 			.ifEmpty { doc.select(".listupd article.maindet") }
 		return articles.mapNotNull { article ->
-			val link = article.selectFirst("h3 a, a[data-kol-series-title-source], .kol-series-archive__cover")
+			val link = article.selectFirst("h3 a, a.kol-search__cover, a[data-kol-series-title-source], .kol-series-archive__cover")
 				?: article.selectFirst(".mdthumb a")
 				?: return@mapNotNull null
 			val href = link.attrAsRelativeUrlOrNull("href") ?: return@mapNotNull null

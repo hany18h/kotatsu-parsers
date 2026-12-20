@@ -332,4 +332,14 @@ internal class CeneleTest {
 		assertFalse(content.text().contains("إعلان مخفي"))
 		assertFalse(content.text().contains("تطبيق فضاء الروايات"))
 	}
+
+	@Test fun legacyPermalinkWithOnePublicChapterAndMovedMarker() {
+		val doc = Jsoup.parse("""
+			<div class="reading-content current" id="chapter-99">
+				<aside><input id="chapter-url-99"></aside>
+				<section><p>أول فقرة</p><p>آخر فقرة</p></section>
+			</div>
+		""")
+		assertEquals("أول فقرة آخر فقرة", Cenele.findDirectChapterContent(doc, null)?.text())
+	}
 }

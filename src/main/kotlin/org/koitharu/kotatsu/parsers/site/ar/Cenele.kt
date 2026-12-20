@@ -455,16 +455,22 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 			} else {
 				doc.selectFirst(".reading-content.current, .reading-content[data-block-chapter-id]")
 			}
-			if (chapterRoot == null) return null
+			// Legacy permalinks may lack a locator. Never substitute another id.
+			val root = chapterRoot ?: if (locator == null) doc.select(".reading-content").singleOrNull() else null
+			if (root == null) return null
 			// Cenele now randomizes the wrapper tag/class and adds `text-left` only
 			// after JavaScript runs. The hidden chapter URL is the stable server-side
 			// marker, so prefer its direct parent over generic article elements (which
 			// can be donation/promo cards inside the same chapter container).
 			val exactMarker = locator?.let { value ->
-				chapterRoot.selectFirst("input#chapter-url-${value.chapterId}")
-			} ?: chapterRoot.selectFirst("input[id^=chapter-url-]")
-			return exactMarker?.parent()
-				?: chapterRoot.selectFirst(".text-left, .text-content, .text-chapter-content, article")
+				root.selectFirst("input#chapter-url-${value.chapterId}")
+			} ?: root.selectFirst("input[id^=chapter-url-]")
+			val markerParent = exactMarker?.parent()
+			if (markerParent?.selectFirst("p, img") != null) return markerParent
+			return root.selectFirst(".text-left, .text-content, .text-chapter-content")
+				?: root.select("p").filterNot { it.closest("[data-nhv-reader-promo], [hidden], [inert]") != null }
+					.mapNotNull { it.parent() }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+				?: root.selectFirst("article") ?: markerParent
 		}
 
 		internal fun sanitizeChapterContent(content: Element): Element {

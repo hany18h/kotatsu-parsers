@@ -34,4 +34,13 @@ internal class SkyWorldTLTest {
 		assertEquals("نص", Jsoup.parse(chapter.html).text())
 		assertThrows(IllegalStateException::class.java) { parser.parseText(Jsoup.parse("<h1>Access denied</h1>")) }
 	}
+
+	@Test fun splitsReaderLinesWithoutEmptyBlocksOrLosingFormatting() {
+		val text = parser.parseText(Jsoup.parse("""
+			<div class="actual-text"><p>أول<br><br><br><b>ثان</b><br>آخر</p></div>
+		"""))
+		val body = Jsoup.parse(text.html)
+		assertEquals(listOf("أول", "ثان", "آخر"), body.select("p").eachText())
+		assertEquals("ثان", body.select("p b").text())
+	}
 }

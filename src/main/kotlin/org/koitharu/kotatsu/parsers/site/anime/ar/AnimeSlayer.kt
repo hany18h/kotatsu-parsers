@@ -280,8 +280,9 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 			}
 			else -> buildList {
 				addAll(extractPageLinks(serverUrl, "https://anslayer.com/"))
-				alternativeUrlFromCdn(serverUrl)?.let { fallbackUrl ->
-					addAll(loadAlternativeLinks(fallbackUrl))
+				// A failing mirror must never suppress a playable response from the CDN.
+				if (isEmpty()) {
+					alternativeUrlFromCdn(serverUrl)?.let { addAll(loadAlternativeLinks(it)) }
 				}
 			}.distinct()
 		}
@@ -337,6 +338,9 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 	}
 
 	private suspend fun resolveStreamTape(url: String, serverName: String): AnimeStream? {
+		if (url.contains("/get_video?", ignoreCase = true)) {
+			return createStream("$serverName • StreamTape", url, "https://streamtape.com/")
+		}
 		val raw = statelessWebClient.httpGet(url, pageHeaders("https://anslayer.com/")).parseRaw()
 		val direct = extractStreamTapeScriptUrl(raw, url)
 			?: extractStreamTapeDirectUrl(Jsoup.parse(raw, url), url)

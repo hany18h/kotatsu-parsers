@@ -30,4 +30,17 @@ internal class KolNovelCurrentMarkupTest {
 		assertEquals(12f, chapters.single().number)
 		assertEquals("الفصل الثاني عشر", chapters.single().title)
 	}
+
+	@Test fun searchCardsUseTheSeriesNotTheLatestChapter() {
+		val document = Jsoup.parse("""
+			<article class="kol-search__item">
+			  <a class="kol-search__cover" href="/series/example/"><img src="/cover.jpg"></a>
+			  <h3><a href="/series/example/">سيد</a></h3>
+			  <a class="kol-search__read" href="/series/example/chapter-1/">اقرأ</a>
+			</article>
+		""", "https://kolnovel.com/?s=test")
+		val result = KolNovel(MangaLoaderContextMock).parseListing(document).single()
+		assertEquals("/series/example/", result.url)
+		assertEquals("سيد", result.title)
+	}
 }

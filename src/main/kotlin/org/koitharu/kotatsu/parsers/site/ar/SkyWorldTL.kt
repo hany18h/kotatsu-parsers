@@ -105,28 +105,61 @@ internal class SkyWorldTL(loader: MangaLoaderContext) :
 
 	override suspend fun getChapterContent(chapter: MangaChapter): NovelChapterContent {
 		require(CHAPTER_PATH.matches(chapter.url))
-		return parseText(get("https://$domain${chapter.url}").parseHtml())
+		return parseText(get("https://$domain${chapter.url}", reading = true).parseHtml())
 	}
 
 	internal fun parseText(doc: Document): NovelChapterContent {
 		val body = doc.selectFirst("#nsw-text-body, .actual-text") ?: doc.selectFirst("#reading-content")
 			?: error("تعذّر العثور على نص الفصل")
 		body.select("script,style,iframe,noscript,nav,form,button,aside,.adsbygoogle,[hidden]").remove()
+		// A full chapter can arrive in a single paragraph with hundreds of repeated
+		// line breaks. Keep inline markup and emit one block per non-empty line.
+		for (paragraph in body.select("p:has(> br)").toList()) {
+			var line = org.jsoup.nodes.Element("p")
+			for (node in paragraph.childNodes().toList()) {
+				if (node.nodeName() == "br") {
+					if (line.hasText() || line.selectFirst("img") != null) paragraph.before(line)
+					line = org.jsoup.nodes.Element("p")
+				} else {
+					line.appendChild(node)
+				}
+			}
+			if (line.hasText() || line.selectFirst("img") != null) paragraph.before(line)
+			paragraph.remove()
+		}
 		require(body.text().isNotBlank()) { "نص الفصل فارغ" }
 		return NovelChapterContent("<article dir=\"rtl\">${body.html()}</article>")
 	}
 
 	// Library, chapter lists and reading share the same per-site request limit.
-	private suspend fun get(url: String): okhttp3.Response = requestGate.withLock {
-		val elapsed = (System.nanoTime() - lastRequest) / 1_000_000L
-		if (lastRequest != 0L && elapsed in 0 until SPACING_MS) delay(SPACING_MS - elapsed)
-		lastRequest = System.nanoTime()
-		webClient.httpGet(url)
+	private suspend fun get(url: String, reading: Boolean = false): okhttp3.Response {
+		if (reading) waitingReaders.incrementAndGet()
+		try {
+			while (true) {
+				val waitMs = requestGate.withLock {
+					val elapsed = (System.nanoTime() - lastRequest) / 1_000_000L
+					when {
+						!reading && waitingReaders.get() > 0 -> 120L
+						lastRequest != 0L && elapsed in 0 until SPACING_MS -> SPACING_MS - elapsed
+						else -> {
+							lastRequest = System.nanoTime()
+							0L
+						}
+					}
+				}
+				if (waitMs == 0L) break
+				delay(waitMs)
+			}
+		} finally {
+			if (reading) waitingReaders.decrementAndGet()
+		}
+		return webClient.httpGet(url)
 	}
 
 	private companion object {
 		const val SPACING_MS = 3_200L
 		val requestGate = Mutex()
+		val waitingReaders = java.util.concurrent.atomic.AtomicInteger()
 		var lastRequest = 0L
 		val CHAPTER_PATH = Regex("""/(?:series/[\w%-]+/c[\w.-]+|\d{4}/\d{2}/[^/?#]+\.html)""")
 	}
