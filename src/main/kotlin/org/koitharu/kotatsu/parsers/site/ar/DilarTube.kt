@@ -107,6 +107,7 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         return emptyList()
     }
 
+    private val imagePacer = DilarImagePacer()
     private val browserImages = RequestedImageBatcher<Pair<String, ByteArray>>(fetch = ::fetchImagesThroughBrowser)
 
     /**
@@ -122,7 +123,17 @@ internal class DilarTube(private val loaderContext: MangaLoaderContext) :
         // Byte offsets of a rendered image do not address the scrambled source.
         val request = if (tiles != null) original.newBuilder().removeHeader("Range").removeHeader("If-Range").build() else original
         val url = request.url.newBuilder().fragment(null).build().toString()
+        if (isReleaseImage) imagePacer.awaitSlot { chain.call().isCanceled() }
         val response = chain.proceed(request)
+        if (isReleaseImage) {
+            imagePacer.record(response.code, response.header("Retry-After"))
+            if (response.code == 429 || (!response.isSuccessful && response.header("Retry-After") != null)) return response
+            if (response.isSuccessful && response.header("Content-Type")?.startsWith("text/html", true) == true) {
+                // Do not pass a block page to the bitmap decoder or save it as a completed image.
+                response.close()
+                throw java.io.IOException("أعاد خادم ديلار صفحة بدلاً من الصورة. أوقف التحميل وحاول لاحقًا.")
+            }
+        }
         if (!isReleaseImage || (response.code != 403 && response.code != 503)) {
             return if (response.isSuccessful && tiles != null) {
                 loaderContext.redrawImageResponse(response) { tiles.redraw(loaderContext, it) }
