@@ -43,4 +43,11 @@ internal class SkyWorldTLTest {
 		assertEquals(listOf("أول", "ثان", "آخر"), body.select("p").eachText())
 		assertEquals("ثان", body.select("p b").text())
 	}
+
+	@Test fun handlesBareTextAlongsideExistingParagraphs() {
+		val text = parser.parseText(Jsoup.parse("""
+			<div id="nsw-text-body">أول<br><br><br>ثان<p>ثالث</p>رابع<br>آخر</div>
+		"""))
+		assertEquals(listOf("أول", "ثان", "ثالث", "رابع", "آخر"), Jsoup.parse(text.html).select("p").eachText())
+	}
 }

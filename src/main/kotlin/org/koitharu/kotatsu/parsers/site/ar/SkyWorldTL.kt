@@ -7,6 +7,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import org.koitharu.kotatsu.parsers.MangaLoaderContext
 import org.koitharu.kotatsu.parsers.MangaSourceParser
 import org.koitharu.kotatsu.parsers.config.ConfigKey
@@ -112,20 +113,29 @@ internal class SkyWorldTL(loader: MangaLoaderContext) :
 		val body = doc.selectFirst("#nsw-text-body, .actual-text") ?: doc.selectFirst("#reading-content")
 			?: error("تعذّر العثور على نص الفصل")
 		body.select("script,style,iframe,noscript,nav,form,button,aside,.adsbygoogle,[hidden]").remove()
-		// A full chapter can arrive in a single paragraph with hundreds of repeated
-		// line breaks. Keep inline markup and emit one block per non-empty line.
-		for (paragraph in body.select("p:has(> br)").toList()) {
-			var line = org.jsoup.nodes.Element("p")
-			for (node in paragraph.childNodes().toList()) {
-				if (node.nodeName() == "br") {
-					if (line.hasText() || line.selectFirst("img") != null) paragraph.before(line)
-					line = org.jsoup.nodes.Element("p")
-				} else {
-					line.appendChild(node)
+		// Both the new reader and legacy posts contain runs of bare text
+		// separated by repeated line breaks, sometimes without a wrapping p.
+		val containers = body.select("br").mapNotNull { it.parent() }.distinct().asReversed()
+		for (container in containers) {
+			val wrapper = if (container.tagName() == "p") container.tagName("div") else container
+			val nodes = wrapper.childNodes().toList()
+			wrapper.empty()
+			var line = Element("p")
+			fun endLine() {
+				if (line.hasText() || line.selectFirst("img") != null) wrapper.appendChild(line)
+				line = Element("p")
+			}
+			for (node in nodes) {
+				when {
+					node.nodeName() == "br" -> endLine()
+					node is Element && node.isBlock -> {
+						endLine()
+						wrapper.appendChild(node)
+					}
+					else -> line.appendChild(node)
 				}
 			}
-			if (line.hasText() || line.selectFirst("img") != null) paragraph.before(line)
-			paragraph.remove()
+			endLine()
 		}
 		require(body.text().isNotBlank()) { "نص الفصل فارغ" }
 		return NovelChapterContent("<article dir=\"rtl\">${body.html()}</article>")
