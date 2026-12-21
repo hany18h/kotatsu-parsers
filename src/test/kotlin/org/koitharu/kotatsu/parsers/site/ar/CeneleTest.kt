@@ -9,6 +9,17 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 internal class CeneleTest {
+	@Test fun librarySettingsReadOneObjectIncludingNestedFieldsAndLiteralBraces() {
+		val settings = Cenele.librarySettings("""
+			var nhvLibrary = {"text":"a } b","nested":{"count":2},"nonce":"test"}; initLibrary();
+		""")
+		assertEquals("test", settings?.getString("nonce"))
+		assertEquals(2, settings?.getJSONObject("nested")?.getInt("count"))
+		assertNull(Cenele.librarySettings("var nhvLibrary = {"))
+		assertNull(Cenele.librarySettings("var nhvLibrary = null;"))
+		assertNull(Cenele.librarySettings("var othernhvLibrary = {};"))
+	}
+
 	@Test fun offersVerificationInsteadOfAnEmptySourceAndRetriesNativeHtmlAfterwards()=kotlinx.coroutines.runBlocking {
 		val fixture=object:org.koitharu.kotatsu.parsers.MangaLoaderContext() {
 			var verified=false

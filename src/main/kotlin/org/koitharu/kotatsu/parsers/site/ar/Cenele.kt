@@ -5,6 +5,7 @@ import okhttp3.Headers
 import org.koitharu.kotatsu.parsers.exception.ContentUnavailableException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -130,8 +131,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		val catalogue = "https://$domain/cont/"
 		val doc = loadPublicDocument(catalogue, "https://$domain/", "article.nhv-library-card, #nhvLibSearchInput")
 		val settings = doc.select("script:not([src])").firstNotNullOfOrNull { script ->
-			val data = LIBRARY_SETTINGS.find(script.data())?.groupValues?.get(1)
-			data?.let { runCatching { JSONObject(it) }.getOrNull() }
+			librarySettings(script.data())
 		} ?: return null
 		val endpoint = catalogue.toHttpUrl().resolve(settings.optString("ajaxUrl")) ?: return null
 		if (!endpoint.isHttps || endpoint.host != domain || endpoint.port != 443 ||
@@ -432,7 +432,19 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		.build()
 
 	internal companion object {
-		private val LIBRARY_SETTINGS = Regex("""\bnhvLibrary\s*=\s*(\{[^}]*})""")
+		// Android's regex engine rejects a bare closing brace at class initialization.
+		// Match only the assignment and let JSONTokener consume exactly one object.
+		private val LIBRARY_ASSIGNMENT = Regex("""\bnhvLibrary\s*=\s*""")
+
+		internal fun librarySettings(script: String): JSONObject? {
+			val start = LIBRARY_ASSIGNMENT.find(script)?.range?.last?.plus(1) ?: return null
+			return try {
+				JSONTokener(script.substring(start)).nextValue() as? JSONObject
+			} catch (_: org.json.JSONException) {
+				null
+			}
+		}
+
 		private val BOOK_PATH = Regex("""/cont/[^/]+/?""")
 		private const val CHAPTERS_PER_PAGE = 100
 		private const val MAX_CHAPTER_PAGES = 50
