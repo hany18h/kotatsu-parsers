@@ -73,6 +73,9 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 
 	override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
 		val query = filter.query?.trim().orEmpty()
+		if (query.isNotEmpty() && page <= 1 && filter.states.isEmpty()) {
+			searchLibrary(query)?.let { return it }
+		}
 		val sort = when (order) {
 			SortOrder.POPULARITY -> "views"
 			SortOrder.ALPHABETICAL -> "alphabet"
@@ -84,7 +87,7 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 			val tag = filter.tags.oneOrThrowIfMany()?.key
 			val root = if (tag == null) "/cont/" else "/cont-genre/${tag.urlEncoded()}/"
 			val path = if (page <= 1) root else "${root}page/$page/"
-			"https://$domain$path?m_orderby=$sort"
+			if (sort == "latest" && page <= 1) "https://$domain$path" else "https://$domain$path?m_orderby=$sort"
 		}
 		val doc = loadPublicDocument(
 			url,
@@ -122,13 +125,56 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		}
 	}
 
+	/** Use the same catalogue search as the site's library dropdown. */
+	private suspend fun searchLibrary(query: String): List<Manga>? {
+		val catalogue = "https://$domain/cont/"
+		val doc = loadPublicDocument(catalogue, "https://$domain/", "article.nhv-library-card, #nhvLibSearchInput")
+		val settings = doc.select("script:not([src])").firstNotNullOfOrNull { script ->
+			val data = LIBRARY_SETTINGS.find(script.data())?.groupValues?.get(1)
+			data?.let { runCatching { JSONObject(it) }.getOrNull() }
+		} ?: return null
+		val endpoint = catalogue.toHttpUrl().resolve(settings.optString("ajaxUrl")) ?: return null
+		if (!endpoint.isHttps || endpoint.host != domain || endpoint.port != 443 ||
+			endpoint.encodedPath != "/wp-admin/admin-ajax.php") return null
+		val url = endpoint.newBuilder()
+			.addQueryParameter("action", "nhv_manga_suggest")
+			.addQueryParameter("term", query)
+			.addQueryParameter("nonce", settings.optString("nonce"))
+			.build()
+		val response = webClient.httpGet(url, getRequestHeaders().newBuilder()
+			.set("Accept", "application/json").set("Referer", catalogue).build()).parseJson()
+		if (!response.optBoolean("success")) return null
+		val items = response.optJSONObject("data")?.optJSONArray("items") ?: return null
+		return searchItems(items).takeIf { it.isNotEmpty() && it.size < HTML_LIBRARY_PAGE_SIZE }
+	}
+
+	internal fun searchItems(items: org.json.JSONArray): List<Manga> = buildList {
+		val base = "https://$domain/".toHttpUrl()
+		for (i in 0 until items.length()) {
+			val item = items.optJSONObject(i) ?: continue
+			val target = base.resolve(item.optString("url")) ?: continue
+			if (target.host != base.host || !target.isHttps || target.port != base.port ||
+				target.username.isNotEmpty() || target.password.isNotEmpty() ||
+				!BOOK_PATH.matches(target.encodedPath)) continue
+			val path = target.encodedPath
+			val title = Jsoup.parseBodyFragment(item.optString("title")).text().trim()
+			if (title.isBlank()) continue
+			val cover = item.optString("thumb").takeIf { it.isNotBlank() && it != "null" }
+				?.let(base::resolve)?.takeIf { it.isHttps }?.toString()
+			add(Manga(
+				id = generateUid(path), title = title, altTitles = emptySet(), url = path,
+				publicUrl = path.toAbsoluteUrl(domain), rating = RATING_UNKNOWN, contentRating = null,
+				coverUrl = cover, tags = emptySet(), state = null, authors = emptySet(), source = source,
+			))
+		}
+	}.distinctBy(Manga::id)
+
 	override suspend fun getDetails(manga: Manga): Manga {
 		val pageUrl = manga.url.substringBefore('#').toAbsoluteUrl(domain)
 		val doc = loadPublicDocument(
 			pageUrl,
 			"https://$domain/cont/",
 			"h1.nhv-novel-title, div.post-title h1",
-			noCache = true,
 		)
 		val state = parseState(
 			doc.selectFirst(".nhv-novel-status, .post-status .summary-content")?.text().orEmpty(),
@@ -173,25 +219,43 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		if (request != null) {
 			val items = org.jsoup.select.Elements()
 			val seen = HashSet<String>()
+			val endpoint = "https://$domain/wp-admin/admin-ajax.php".toHttpUrl()
+			val headers = getRequestHeaders().newBuilder()
+				.set("Accept", "application/json")
+				.set("Referer", pageUrl)
+				.build()
+			var nonce = request.second
+			var refreshed = false
+			suspend fun load(page: Int) = publicChapterClient.httpPost(
+				endpoint,
+				mapOf(
+					"action" to "nhv_manga_single_chapters_page",
+					"nonce" to nonce,
+					"manga_id" to request.first,
+					"volume" to "-1",
+					"page" to page.toString(),
+					"per_page" to CHAPTERS_PER_PAGE.toString(),
+					"order" to "desc",
+				),
+				headers,
+			).parseJson()
+
 			for (page in 1..MAX_CHAPTER_PAGES) {
-				val response = publicChapterClient.httpPost(
-					"https://$domain/wp-admin/admin-ajax.php".toHttpUrl(),
-					mapOf(
-						"action" to "nhv_manga_single_chapters_page",
-						"nonce" to request.second,
-						"manga_id" to request.first,
-						"volume" to "-1",
-						"page" to page.toString(),
-						"per_page" to CHAPTERS_PER_PAGE.toString(),
-						"order" to "desc",
-					),
-					Headers.Builder()
-						.add("Accept", "application/json")
-						.add("Referer", pageUrl)
-						.add("X-Requested-With", "XMLHttpRequest")
-						.add("User-Agent", parserUserAgent)
-						.build(),
-				).parseJson()
+				val response = try {
+					load(page)
+				} catch (e: org.jsoup.HttpStatusException) {
+					// Cached book pages can outlive their WordPress form. Use the public
+					// reader's one-time refresh, retaining the current page and earlier rows.
+					// Cloudflare denials and verification requests are separate exceptions.
+					if (e.statusCode != 403 || refreshed) throw e
+					refreshed = true
+					val fresh = publicChapterClient.httpPost(
+						endpoint, mapOf("action" to "nhv_refresh_front_nonces"), headers,
+					).parseJson()
+					nonce = fresh.takeIf { it.optBoolean("success") }?.optJSONObject("data")
+						?.optString("chapters_nonce")?.takeIf { it.isNotBlank() && it != "null" } ?: throw e
+					load(page)
+				}
 				check(response.optBoolean("success")) { "Cenele rejected the public chapter list request" }
 				val fragment = Jsoup.parseBodyFragment(response.optString("html"), pageUrl)
 				val pageItems = fragment.select("li.wp-manga-chapter")
@@ -288,13 +352,11 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 			.toAbsoluteUrl(domain)
 		val locator = parseCeneleChapterLocator(chapter.url)
 
-		// Use only the public reader page. Its markup is randomized on every
-		// response, so bypass cached/304 bodies and locate the stable chapter marker.
+		// Read the canonical chapter and match its stable chapter marker.
 		val doc = loadPublicDocument(
 			cleanUrl,
 			"https://$domain/",
 			".reading-content p, .reading-content img",
-			noCache = true,
 		)
 		val content = findDirectChapterContent(doc, locator) ?: return null
 
@@ -328,11 +390,10 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		url: String,
 		referer: String,
 		readySelector: String,
-		noCache: Boolean = false,
 	): Document {
 		// The host already distinguishes an interactive challenge from a denial
 		// at the HTTP layer. Do not wrap those failures in another browser action.
-		val direct = webClient.httpGet(url, siteHeaders(referer, noCache)).parseHtml()
+		val direct = publicChapterClient.httpGet(url, siteHeaders(referer)).parseHtml()
 		if (isHardBlock(direct)) throw ContentUnavailableException(DENIED)
 		if (isReadyDocument(direct, readySelector)) return direct
 		if (isBlockedDocument(direct)) loaderContext.requestBrowserAction(this, url)
@@ -365,21 +426,14 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		throw ContentUnavailableException("تعذر تحميل محتوى فضاء الروايات. حاول لاحقًا.")
 	}
 
-	private fun siteHeaders(referer: String, noCache: Boolean = false): Headers = Headers.Builder()
-		.add("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
-		.add("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
-		.add("Referer", referer)
-		.add("Upgrade-Insecure-Requests", "1")
-		.add("User-Agent", parserUserAgent)
-		.apply {
-			if (noCache) {
-				add("Cache-Control", "no-cache, no-store")
-				add("Pragma", "no-cache")
-			}
-		}
+	private fun siteHeaders(referer: String): Headers = getRequestHeaders().newBuilder()
+		.set("Accept", "text/html,application/xhtml+xml")
+		.set("Referer", referer)
 		.build()
 
 	internal companion object {
+		private val LIBRARY_SETTINGS = Regex("""\bnhvLibrary\s*=\s*(\{[^}]*})""")
+		private val BOOK_PATH = Regex("""/cont/[^/]+/?""")
 		private const val CHAPTERS_PER_PAGE = 100
 		private const val MAX_CHAPTER_PAGES = 50
 		private val CHAPTERS_POST_ID = Regex("""["']postId["']\s*:\s*["']?(\d+)""")

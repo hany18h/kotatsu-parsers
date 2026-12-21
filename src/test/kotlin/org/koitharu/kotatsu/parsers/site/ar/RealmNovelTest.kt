@@ -39,6 +39,16 @@ internal class RealmNovelTest {
 		assertTrue(book.description!!.contains("الموقع: 2"))
 	}
 
+	@Test fun keepsEveryPublishedChapterBeyondThePreviewWindow() {
+		val links = (1..83).joinToString("") {
+			"""<a class="chapter-row" href="/novel/test/chapter/$it">الفصل $it</a>"""
+		}
+		val book = parser.details(manga, Jsoup.parse("""
+			<article class="novel-head"></article><div class="chapters">$links</div>
+		"""))
+		assertEquals((1..83).map(Int::toFloat), book.chapters!!.map { it.number })
+	}
+
 	@Test fun readsOnlyPublicProse() {
 		val html = parser.text(Jsoup.parse("""
 			<h1>صفحة</h1><div class="chapter-content"><p>أولاً</p><aside>إعلان</aside>

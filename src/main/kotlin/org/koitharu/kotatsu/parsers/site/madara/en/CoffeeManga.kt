@@ -237,9 +237,12 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 				const total = Number(props.total);
 				if (!Number.isInteger(total) || total < 1 || total > 10000) return null;
 				const state = window.__coffeePages || (window.__coffeePages = {urls:{}, tries:0});
-				const button = name => Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === name);
+				const button = name => Array.from(document.querySelectorAll('button')).find(b => {
+					const label = b.textContent.trim();
+					return label === name || label === (name === 'Strip' ? 'reader.mode_vertical' : 'reader.mode_paged');
+				});
 				const add = (n, src) => {
-					if (!src || n < 1 || n > total) return;
+					if (!src || n < 1 || n > total || /^(data:|blob:)/i.test(src)) return;
 					const url = new URL(src, location.href);
 					if (url.origin === location.origin && url.pathname.startsWith('/img/')) state.urls[n] = url.href;
 				};
@@ -248,11 +251,17 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 					const root = document.querySelector('main.reader-pages, main[aria-label="Chapter pages"]');
 					if (!root) return;
 					let next;
-					for (const img of root.querySelectorAll('img')) {
+					const images = Array.from(root.querySelectorAll('img'));
+					for (const [index, img] of images.entries()) {
 						const m = (img.alt || '').match(/^Page\s+(\d+)/i);
-						if (!m) continue;
-						const i = Number(m[1]);
-						add(i,img.getAttribute('data-src') || img.getAttribute('src') || img.currentSrc);
+						// After hydration a locale bundle can replace the alt text with
+						// reader.page_alt. Only use DOM order for a complete strip.
+						const i = m ? Number(m[1]) : images.length === total ? index + 1 : 0;
+						if (!i) continue;
+						for (const src of [img.getAttribute('data-src'), img.getAttribute('src'), img.currentSrc]) {
+							add(i,src);
+							if (state.urls[i]) break;
+						}
 						if (!state.urls[i] && !next) next = img;
 					}
 					if (Object.keys(state.urls).length === total) {

@@ -17,6 +17,30 @@ import java.io.IOException
 import org.junit.jupiter.api.Assertions.assertTrue
 
 internal class AnimeSlayerTest {
+	@Test fun onlyReusesFreshMirrorsForTheRequestedEpisode() = runTest {
+		var time = 0L
+		var calls = 0
+		val cache = AnimeSlayer.EpisodeSnapshot { time }
+		val rows = JSONArray("""[{"episode_id":"1","episode_urls":[{"url":"https://example.com/a.mp4"}]}]""")
+		cache.remember("series", rows)
+		suspend fun request(id: String, episode: String) = cache.get(id, episode) { calls++; rows }
+		assertEquals(rows, request("series", "1"))
+		assertEquals(0, calls)
+		time += 60_000_000_000L
+		request("series", "1")
+		request("other", "1")
+		request("other", "2")
+		cache.forget(rows)
+		request("other", "1")
+		assertEquals(4, calls)
+	}
+
+	@Test fun directVideoAndManifestResponsesAreNotParsedAsHtml() {
+		assertTrue(AnimeSlayer.isPlayableResponse("video/mp4"))
+		assertTrue(AnimeSlayer.isPlayableResponse("application/vnd.apple.mpegurl; charset=UTF-8"))
+		assertEquals(false, AnimeSlayer.isPlayableResponse("text/html"))
+	}
+
 	@Test fun returnsWorkingProviderWhenAnotherProviderNeverFinishes() = runTest {
 		val stream = AnimeStream(name = "Working", url = "https://cdn.example/episode.mp4", headers = emptyMap(), quality = null)
 		val result = AnimeSlayer.resolveAvailable(listOf("stuck", "broken", "working"), 1_000) {

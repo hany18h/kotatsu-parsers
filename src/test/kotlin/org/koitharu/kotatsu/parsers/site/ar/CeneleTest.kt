@@ -352,4 +352,18 @@ internal class CeneleTest {
 		assertTrue(Cenele.isBlockedDocument(challenge))
 		assertFalse(Cenele.isBlockedDocument(Jsoup.parse("<article>نص الفصل متاح</article>")))
 	}
+
+	@Test fun publicLibrarySearchUsesTheSameIdsAndRejectsOtherDestinations() {
+		val parser = Cenele(org.koitharu.kotatsu.parsers.MangaLoaderContextMock)
+		val rows = org.json.JSONArray("""[
+			{"url":"https://cenele.com/cont/authors-pov/","title":"منظور المؤلف","thumb":"/c.jpg"},
+			{"url":"/cont/authors-pov/","title":"duplicate"},
+			{"url":"https://example.com/cont/fake/","title":"foreign"},
+			{"url":"/cont/authors-pov/chapter-13/","title":"chapter"}
+		]""")
+		val book = parser.searchItems(rows).single()
+		assertEquals("/cont/authors-pov/", book.url)
+		assertEquals("منظور المؤلف", book.title)
+		assertEquals("https://cenele.com/c.jpg", book.coverUrl)
+	}
 }

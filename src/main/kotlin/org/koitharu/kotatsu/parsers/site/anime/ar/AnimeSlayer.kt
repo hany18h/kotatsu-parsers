@@ -2,6 +2,8 @@ package org.koitharu.kotatsu.parsers.site.anime.ar
 
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
@@ -145,6 +147,7 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 		val animeId = manga.url.substringAfter(ANIME_PATH).substringBefore('/')
 		if (animeId.isBlank()) return manga
 		val details = loadDetails(animeId) ?: return manga
+		episodeRows(details)?.let { recentEpisodes.remember(animeId, it) }
 		val cover = details.optString("anime_cover_image_full_url")
 			.takeIf(String::isNotBlank)
 			?: details.optString("anime_cover_image_url").takeIf(String::isNotBlank)
@@ -179,19 +182,56 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 		}
 		val animeId = parts[0]
 		val episodeId = parts[1]
-		val details = loadDetails(animeId) ?: return emptyList()
-		val episodes = episodeRows(details) ?: return emptyList()
-		val episode = findEpisode(episodes, episodeId, chapter.number)
-			?: return emptyList()
-		val servers = episode.optJSONArray("episode_urls") ?: return emptyList()
+		val episodes = recentEpisodes.get(animeId, episodeId) {
+			loadDetails(animeId)?.let(::episodeRows)
+		} ?: return emptyList()
+		val servers = findEpisode(episodes, episodeId, chapter.number)?.optJSONArray("episode_urls")
+		if (servers == null || servers.length() == 0) {
+			recentEpisodes.forget(episodes)
+			return emptyList()
+		}
 
 		val available = uniqueServers(servers)
 		val advertised = available.mapNotNull(::serverLink).mapTo(hashSetOf(), ::mirrorKey)
-		val streams = resolveAvailable(available, 18_000) { server ->
-			resolveServer(server, advertised)
+		try {
+			val streams = resolveAvailable(available, 18_000) { server ->
+				resolveServer(server, advertised)
+			}
+			if (streams.isEmpty()) throw IOException("لا توجد روابط تشغيل متاحة لهذه الحلقة من أنمي سلاير حاليًا.")
+			return streams
+		} catch (error: Exception) {
+			recentEpisodes.forget(episodes)
+			throw error
 		}
-		if (streams.isEmpty()) throw IOException("لا توجد روابط تشغيل متاحة لهذه الحلقة من أنمي سلاير حاليًا.")
-		return streams
+	}
+
+	// Details already contain every episode and its mirrors. Reuse one short-lived
+	// snapshot, not the media responses or a growing list of entire series.
+	private val recentEpisodes = EpisodeSnapshot()
+
+	internal class EpisodeSnapshot(private val clock: () -> Long = System::nanoTime) {
+		private class Entry(val anime: String, val rows: JSONArray, val loadedAt: Long)
+		private val current = AtomicReference<Entry?>()
+		private val loading = Mutex()
+
+		fun remember(anime: String, rows: JSONArray) {
+			if (rows.length() > 0) current.set(Entry(anime, rows, clock()))
+		}
+
+		fun forget(rows: JSONArray) {
+			val entry = current.get() ?: return
+			if (entry.rows === rows) current.compareAndSet(entry, null)
+		}
+
+		suspend fun get(anime: String, episode: String, fetch: suspend () -> JSONArray?): JSONArray? = loading.withLock {
+			val cached = current.get()
+			if (cached != null && cached.anime == anime && clock() - cached.loadedAt < 60_000_000_000L &&
+				(0 until cached.rows.length()).any { index ->
+					val row = cached.rows.optJSONObject(index)
+					row?.optString("episode_id") == episode && (row.optJSONArray("episode_urls")?.length() ?: 0) > 0
+				}) return@withLock cached.rows
+			fetch()?.also { remember(anime, it) }
+		}
 	}
 
 	private suspend fun loadDetails(animeId: String): JSONObject? {
@@ -275,6 +315,7 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 			.trim()
 			.ifEmpty { "Server" }
 		val serverUrl = serverLink(server) ?: return emptyList()
+		var directResponse: String? = null
 		val candidates = when {
 			isDirectMediaUrl(serverUrl) || serverUrl.contains("/get_video?", ignoreCase = true) -> listOf(serverUrl)
 			isOkRuUrl(serverUrl) || serverUrl.contains("mediafire.com/", true) ||
@@ -283,7 +324,7 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 				loadAlternativeLinks(serverUrl)
 			}
 			else -> buildList {
-				addAll(extractPageLinks(serverUrl, "https://anslayer.com/"))
+				addAll(extractPageLinks(serverUrl, "https://anslayer.com/") { directResponse = it })
 				// A failing mirror must never suppress a playable response from the CDN.
 				if (isEmpty()) {
 					alternativeUrlFromCdn(serverUrl)?.takeUnless { mirrorKey(it) in advertised }
@@ -297,6 +338,7 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 			// MediaFire, in particular, can be unavailable on one network while
 			// StreamTape from the same response is still playable.
 			when {
+				candidate == directResponse -> listOf(createStream(serverName, candidate, serverUrl))
 				candidate.contains("mediafire.com", ignoreCase = true) -> {
 					listOfNotNull(resolveMediaFire(candidate, serverName))
 				}
@@ -364,10 +406,21 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 		return createStream("$serverName • StreamTape", direct, url)
 	}
 
-	private suspend fun extractPageLinks(url: String, referer: String): List<String> {
-		val raw = runCatchingCancellable {
-			statelessWebClient.httpGet(url, pageHeaders(referer)).parseRaw()
+	private suspend fun extractPageLinks(url: String, referer: String, onMedia: (String) -> Unit = {}): List<String> {
+		val response = runCatchingCancellable {
+			statelessWebClient.httpGet(url, pageHeaders(referer))
 		}.getOrNull() ?: return emptyList()
+		val raw = response.use {
+			// A mirror can redirect straight to an MP4 or playlist. Never
+			// read an entire video into a string while looking for embeds.
+			val resolved = it.request.url.toString()
+			if (it.isSuccessful && isPlayableResponse(it.body.contentType()?.toString())) {
+				onMedia(resolved)
+				return listOf(resolved)
+			}
+			if (!it.isSuccessful || it.body.contentLength() > 2_000_000) return emptyList()
+			it.peekBody(2_000_000).string()
+		}
 		return buildList {
 			addAll(findDirectMediaUrls(raw))
 			findStreamTapeUrl(raw)?.let(::add)
@@ -818,6 +871,11 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 				return url
 			}
 			return "$url${if ('?' in url) '&' else '?'}stream=1"
+		}
+
+		fun isPlayableResponse(type: String?): Boolean {
+			val mime = type?.substringBefore(';')?.trim()?.lowercase() ?: return false
+			return mime.startsWith("video/") || mime == "application/x-mpegurl" || mime == "application/vnd.apple.mpegurl"
 		}
 
 		fun isDirectMediaUrl(value: String): Boolean {
