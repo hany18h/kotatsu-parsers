@@ -53,7 +53,8 @@ class ParserProcessor(
                 writeContent(sourcesWriter, factoryWriter, symbols)
             }
         }
-        writeSummary(totalCount)
+        // Later KSP rounds have no new catalogue and must not reset its count to zero.
+        if (sourcesFile != null) writeSummary(totalCount)
         return ret
     }
 
