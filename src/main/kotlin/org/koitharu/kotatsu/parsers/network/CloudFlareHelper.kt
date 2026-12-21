@@ -21,7 +21,7 @@ public object CloudFlareHelper {
 			return PROTECTION_NOT_DETECTED
 		}
 		val content = try {
-			response.peekBody(Long.MAX_VALUE).use {
+			response.peekBody(256L * 1024).use {
 				Jsoup.parse(it.byteStream(), Charsets.UTF_8.name(), response.request.url.toString())
 			}
 		} catch (_: IllegalStateException) {
@@ -38,6 +38,8 @@ public object CloudFlareHelper {
 			) != null ||
 				"sorry, you have been blocked" in bodyText ||
 				"error 1020" in bodyText ||
+				"you are unable to access" in bodyText ||
+				"attention required" in title && "cloudflare" in title ||
 				"access denied" in bodyText && response.header("Server").equals("cloudflare", ignoreCase = true) ->
 				PROTECTION_BLOCKED
 
@@ -50,7 +52,8 @@ public object CloudFlareHelper {
 				"/cdn-cgi/challenge-platform/" in html ||
 				"window._cf_chl_opt" in html ||
 				"cf-turnstile-response" in html ||
-				("just a moment" in title && "cloudflare" in html) ->
+				response.header("cf-mitigated").equals("challenge", ignoreCase = true) ||
+				(("just a moment" in title || title.startsWith("لحظة")) && "cloudflare" in html) ->
 				PROTECTION_CAPTCHA
 
 			else -> PROTECTION_NOT_DETECTED

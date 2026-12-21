@@ -311,4 +311,16 @@ internal class AnimeSlayerTest {
 			AnimeSlayer.extractStreamTapeScriptUrl(raw, "https://streamtape.to/v/video-id"),
 		)
 	}
+
+	@Test fun handlesArrayEpisodesAndGroupsDuplicateMirrors() {
+		val details = org.json.JSONObject("""{"episodes":[{"episode_id":4}]}""")
+		assertEquals(1, AnimeSlayer.episodeRows(details)?.length())
+		val rows = org.json.JSONArray("""[
+			{"episode_url":"https://a-reslayer.com/la/public/api/f?n=title\\1"},
+			{"url":"https://a-reslayer.com/la/public/api/f?n=title%5C1"},
+			{"file":"https://media.example/watch.mp4"},
+			{"link":"null"}
+		]""")
+		assertEquals(2, AnimeSlayer.uniqueServers(rows).size)
+	}
 }

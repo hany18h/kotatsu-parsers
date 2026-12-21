@@ -1,6 +1,8 @@
 package org.koitharu.kotatsu.parsers.site.ar
 
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
+import org.koitharu.kotatsu.parsers.exception.ContentUnavailableException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -328,47 +330,39 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 		readySelector: String,
 		noCache: Boolean = false,
 	): Document {
-		// Prefer the server-rendered public HTML. Android WebView is only a
-		// fallback when the server blocks the direct request.
-		val directResult = runCatchingCancellable {
-			webClient.httpGet(url, siteHeaders(referer, noCache)).parseHtml()
-		}
-		directResult.getOrNull()?.takeIf { isReadyDocument(it, readySelector) }?.let { return it }
+		// The host already distinguishes an interactive challenge from a denial
+		// at the HTTP layer. Do not wrap those failures in another browser action.
+		val direct = webClient.httpGet(url, siteHeaders(referer, noCache)).parseHtml()
+		if (isHardBlock(direct)) throw ContentUnavailableException(DENIED)
+		if (isReadyDocument(direct, readySelector)) return direct
+		if (isBlockedDocument(direct)) loaderContext.requestBrowserAction(this, url)
 
 		val webViewResult = runCatchingCancellable {
 			val quotedSelector = JSONObject.quote(readySelector)
 			val emptySelector = if (readySelector.contains("nhv-library-card"))
 				".no-posts, .search-no-results, .nhv-library-empty" else ""
-			val rawResult = loaderContext.evaluateJs(
+			val rawResult = withTimeoutOrNull(10_000L) { loaderContext.evaluateJs(
 				url,
 				"""
 				(function() {
 				  if (document.readyState === 'loading') return null;
-				  if (document.querySelector('#cf-error-details') || /Attention Required/i.test(document.title)) return document.documentElement.outerHTML;
+				  if (document.querySelector('#cf-error-details, #challenge-form') || /Attention Required|Just a moment|^لحظة/i.test(document.title)) return document.documentElement.outerHTML;
 				  if (!document.querySelector($quotedSelector) &&
 				      !(${JSONObject.quote(emptySelector)} && document.querySelector(${JSONObject.quote(emptySelector)}))) return null;
 				  return document.documentElement ? document.documentElement.outerHTML : null;
 				})()
 				""".trimIndent(),
 				mapOf("User-Agent" to parserUserAgent, "Referer" to referer),
-			) ?: return@runCatchingCancellable null
+			) } ?: return@runCatchingCancellable null
 			decodeWebViewString(rawResult)?.let { Jsoup.parse(it, url) }
 		}
-		webViewResult.getOrNull()?.takeIf { isReadyDocument(it, readySelector) }?.let { return it }
-		val blocked = directResult.getOrNull()?.let(::isBlockedDocument) == true ||
-			webViewResult.getOrNull()?.let(::isBlockedDocument) == true ||
-			generateSequence(directResult.exceptionOrNull()) { it.cause }.any {
-				(it as? org.jsoup.HttpStatusException)?.statusCode == 403 ||
-				it.javaClass.simpleName.startsWith("CloudFlare")
-			}
-		if (blocked) {
-			// A managed challenge can require a real foreground browser. Offer the
-			// public page and preserve its cookies, rather than a permanent dead end.
-			loaderContext.requestBrowserAction(this, url)
+		val rendered = webViewResult.getOrThrow()
+		if (rendered != null) {
+			if (isHardBlock(rendered)) throw ContentUnavailableException(DENIED)
+			if (isReadyDocument(rendered, readySelector)) return rendered
+			if (isBlockedDocument(rendered)) loaderContext.requestBrowserAction(this, url)
 		}
-		directResult.exceptionOrNull()?.let { throw it }
-		webViewResult.exceptionOrNull()?.let { throw it }
-		error("Cenele returned a server block page instead of public content")
+		throw ContentUnavailableException("تعذر تحميل محتوى فضاء الروايات. حاول لاحقًا.")
 	}
 
 	private fun siteHeaders(referer: String, noCache: Boolean = false): Headers = Headers.Builder()
@@ -410,7 +404,19 @@ internal class Cenele(private val loaderContext: MangaLoaderContext) :
 			JSONObject("{\"value\":$rawResult}").optString("value").trim().takeIf(String::isNotEmpty)
 		}.getOrNull()
 
+		private const val DENIED = "حظر موقع فضاء الروايات هذا الطلب. لا يوجد اختبار تحقق متاح. حاول لاحقًا."
+
+		internal fun isHardBlock(document: Document): Boolean {
+			if (document.selectFirst("#cf-error-details, .cf-error-details, [data-translate=blocked_why_headline]") != null) return true
+			val title = document.title().lowercase(Locale.ROOT)
+			if ("attention required" in title || "access denied" in title) return true
+			val text = document.body().text().take(500).lowercase(Locale.ROOT)
+			return "you have been blocked" in text || "you are unable to access" in text ||
+				"error 1020" in text || "تم حظرك من قبل الخادم" in text
+		}
+
 		internal fun isBlockedDocument(document: Document): Boolean {
+			if (isHardBlock(document) || document.title().startsWith("لحظة")) return true
 			val text = (document.title() + " " + document.text()).lowercase(Locale.ROOT)
 			return BLOCK_PAGE_MARKERS.any(text::contains) || document.selectFirst("#challenge-form, script[src*=/cdn-cgi/challenge-platform/]") != null
 		}

@@ -1,5 +1,10 @@
 package org.koitharu.kotatsu.parsers.site.madara.en
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import org.koitharu.kotatsu.parsers.exception.TooManyRequestExceptions
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,9 +25,29 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 	override val configKeyDomain = ConfigKey.Domain("coffeemanga.net")
 	override val userAgentKey = ConfigKey.UserAgent(UserAgents.CHROME_MOBILE)
 
-	private suspend fun document(url: String): Document = webClient.httpGet(
-		url, getRequestHeaders().newBuilder().set("Accept", "text/html").set("Accept-Language", "en").build(),
-	).parseHtml()
+	// The catalogue and chapters share a rate limit. A queue prevents each
+	// simultaneous request from independently retrying on the same second.
+	private suspend fun <T> request(load: suspend () -> T): T = gate.withLock {
+		suspend fun attempt(): T {
+			delay(((nextStart - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L))
+			nextStart = System.nanoTime() + 450_000_000L
+			return load()
+		}
+		try {
+			attempt()
+		} catch (e: TooManyRequestExceptions) {
+			val wait = e.getRetryDelay().takeIf { it >= 0 } ?: throw e
+			if (wait > 12_000) throw e
+			nextStart = System.nanoTime() + (wait + 250L) * 1_000_000L
+			attempt()
+		}
+	}
+
+	private suspend fun document(url: String): Document = request {
+		webClient.httpGet(
+			url, getRequestHeaders().newBuilder().set("Accept", "text/html").set("Accept-Language", "en").build(),
+		).parseHtml()
+	}
 
 	override val availableSortOrders = setOf(SortOrder.UPDATED)
 	override val filterCapabilities = MangaListFilterCapabilities(isSearchSupported = true)
@@ -58,7 +83,23 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 	override suspend fun getDetails(manga: Manga): Manga {
 		val doc = document(manga.publicUrl)
 		val data = props(doc)
-		val chapters = if (data?.optJSONArray("chapters") != null) {
+		val index = data?.optJSONObject("chapters_pagination")
+		val fullList = if (index != null && index.optInt("last") > 1) {
+			// The chapter picker advertises a compact, complete catalogue.
+			val endpoint = manga.publicUrl.trimEnd('/') + "/chapters.json"
+			val catalogue = try {
+				request {
+					webClient.httpGet(endpoint, getRequestHeaders().newBuilder()
+						.set("Accept", "application/json").set("Referer", manga.publicUrl).build()).parseJson()
+				}
+			} catch (_: org.koitharu.kotatsu.parsers.exception.NotFoundException) {
+				null
+			} catch (_: org.json.JSONException) {
+				null
+			}
+			catalogue?.let { pickerRows(it, manga.url, index.optInt("total")) }
+		} else null
+		val chapters = fullList ?: if (data?.optJSONArray("chapters") != null) {
 			val rows = mutableListOf<MangaChapter>()
 			val seen = hashSetOf<String>()
 			var page = data
@@ -94,6 +135,22 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 	private fun props(doc: Document): JSONObject? =
 		doc.selectFirst("script[data-page]")?.data()?.let { JSONObject(it).optJSONObject("props") }
 
+	internal fun pickerRows(data: JSONObject, series: String, total: Int): List<MangaChapter>? {
+		val items = data.optJSONArray("items") ?: return null
+		if (items.length() != total || total <= 0) return null
+		val rows = JSONArray()
+		val seen = hashSetOf<String>()
+		for (i in 0 until items.length()) {
+			val item = items.optJSONObject(i) ?: return null
+			val slug = item.optString("slug")
+			val number = CHAPTER.matchEntire("/$slug")?.groupValues?.get(1)?.replace('-', '.') ?: return null
+			if (!seen.add(slug) || !item.has("locked") || !item.has("access")) return null
+			if (item.optBoolean("locked", true) || item.optString("access") != "free") continue
+			rows.put(JSONObject().put("url", series.trimEnd('/') + "/$slug/").put("number", number))
+		}
+		return chapterRows(JSONObject().put("chapters", rows), series).sortedBy(MangaChapter::number)
+	}
+
 	internal fun chapterRows(data: JSONObject, series: String): List<MangaChapter> {
 		val rows = data.optJSONArray("chapters") ?: return emptyList()
 		return buildList {
@@ -113,58 +170,25 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 
 	override suspend fun getPages(chapter: MangaChapter): List<MangaPage> {
 		val url = chapter.url.toAbsoluteUrl(domain)
-		val doc = document(url)
-		val data = props(doc) ?: return pages(doc)
-		if (data.optJSONObject("chapter")?.optBoolean("locked") == true) throw IOException("Locked chapter")
-		val total = data.optInt("total")
-		val visible = data.optJSONArray("pages") ?: return pages(doc)
-		if (total <= 0) throw IOException("No public pages")
-		if (visible.length() == total) {
-			return orderedPages(total, (0 until total).map { visible.getJSONObject(it).getString("src") })
+		// Navigate once. Fetching this same page through HTTP before loading it
+		// in the site's reader consumed a second request for every chapter.
+		val raw = request {
+			withTimeoutOrNull(18_000L) {
+				loader.evaluateJs(url, READER, mapOf(
+					"User-Agent" to config[userAgentKey], "Accept-Language" to "en",
+					"Referer" to url.substringBeforeLast("/chapter-") + "/",
+				))
+			}
+		} ?: throw IOException("تعذر تحميل صور الفصل في الوقت المحدد. افتح الفصل في المتصفح للتحقق من توفره.")
+		val result = JSONObject(raw)
+		when (result.optString("error")) {
+			"locked" -> throw IOException("هذا الفصل مقفل لدى المصدر")
+			"limited" -> throw IOException("طلبات كثيرة لدى Coffee Manga. حاول لاحقًا.")
+			"blocked" -> throw IOException("رفض الموقع الطلب. حاول لاحقًا.")
+			"verify" -> loader.requestBrowserAction(this, url)
 		}
-
-		// Public paged reader only renders one page initially. Use its normal Strip
-		// control and collect page images actually rendered by the site, in order.
-		val raw = loader.evaluateJs(url, """
-			(function(){
-				const root = document.querySelector('main.reader-pages');
-				if (!root || document.readyState === 'loading') return null;
-				const buttons = Array.from(document.querySelectorAll('button'));
-				const strip = buttons.find(b => b.textContent.trim() === 'Strip');
-				const collect = () => {
-					const result = root.__readPages || (root.__readPages = {});
-					for (const img of root.querySelectorAll('img[alt^="Page "]')) {
-						const n = Number(img.alt.split(' ')[1]);
-						const src = img.src;
-						if (n >= 1 && n <= $total && src && src.startsWith('https://') && src.includes('/img/')) result[n] = src;
-					}
-					return result;
-				};
-				const rows = collect();
-				if (Object.keys(rows).length === $total) {
-					clearInterval(root.__readerScroll);
-					const images = Array.from({length:$total}, (_,i) => rows[i+1]);
-					if (root.__choseStrip) buttons.find(b => b.textContent.trim() === 'Pages')?.click();
-					return images;
-				}
-				if (strip && !root.__readerScroll) {
-					if (Object.keys(rows).length <= 1 && strip.getAttribute('aria-pressed') !== 'true') {
-						root.__choseStrip = true;
-						strip.click();
-					}
-					let steps = 0;
-					root.__readerScroll = setInterval(() => {
-						if (!root.isConnected || ++steps > 160 || Object.keys(collect()).length === $total) {
-							clearInterval(root.__readerScroll);
-						} else window.scrollBy(0, Math.max(800, window.innerHeight));
-					}, 150);
-				}
-				return null;
-			})()
-		""".trimIndent(), mapOf("User-Agent" to config[userAgentKey], "Accept-Language" to "en"))
-			?: throw IOException("Incomplete Coffee Manga chapter. Open the source and retry.")
-		val images = JSONArray(raw)
-		return orderedPages(total, (0 until images.length()).map(images::getString))
+		val images = result.getJSONArray("images")
+		return orderedPages(result.getInt("total"), (0 until images.length()).map(images::getString))
 	}
 
 	internal fun orderedPages(total: Int, urls: List<String>): List<MangaPage> {
@@ -197,6 +221,63 @@ internal class CoffeeManga(private val loader: MangaLoaderContext) :
 	}
 
 	private companion object {
+		val gate = Mutex()
+		var nextStart = System.nanoTime()
+		val READER = """
+			(function() {
+				if (document.readyState === 'loading' || !document.body) return null;
+				if (document.querySelector('#cf-error-details') || /attention required|access denied/i.test(document.title)) return {error:'blocked'};
+				if (/too many requests|^429/.test(document.title.toLowerCase())) return {error:'limited'};
+				if (document.querySelector('#challenge-form') || /just a moment|^لحظة/i.test(document.title)) return {error:'verify'};
+				const data = document.querySelector('script[data-page]');
+				if (!data) return null;
+				const props = JSON.parse(data.textContent).props;
+				if (!props || !props.chapter) return null;
+				if (props.chapter.locked || (props.chapter.access && props.chapter.access !== 'free')) return {error:'locked'};
+				const total = Number(props.total);
+				if (!Number.isInteger(total) || total < 1 || total > 10000) return null;
+				const state = window.__coffeePages || (window.__coffeePages = {urls:{}, tries:0});
+				const button = name => Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === name);
+				const add = (n, src) => {
+					if (!src || n < 1 || n > total) return;
+					const url = new URL(src, location.href);
+					if (url.origin === location.origin && url.pathname.startsWith('/img/')) state.urls[n] = url.href;
+				};
+				if (props.pages && props.pages.length === total) props.pages.forEach((p,i) => add(i+1,p.src));
+				const collect = () => {
+					const root = document.querySelector('main.reader-pages, main[aria-label="Chapter pages"]');
+					if (!root) return;
+					let next;
+					for (const img of root.querySelectorAll('img')) {
+						const m = (img.alt || '').match(/^Page\s+(\d+)/i);
+						if (!m) continue;
+						const i = Number(m[1]);
+						add(i,img.getAttribute('data-src') || img.getAttribute('src') || img.currentSrc);
+						if (!state.urls[i] && !next) next = img;
+					}
+					if (Object.keys(state.urls).length === total) {
+						clearInterval(state.tick);
+						return;
+					}
+					const strip = button('Strip');
+					if (strip && strip.getAttribute('aria-pressed') === 'false') {
+						// An early click on server-rendered markup before hydration is a no-op.
+						if (state.tries++ % 5 === 0 && state.tries < 18) { strip.click(); state.changed = true; }
+					} else if (next) {
+						next.scrollIntoView({block:'center'});
+					} else {
+						window.scrollBy(0, Math.max(600, innerHeight * 0.85));
+					}
+				};
+				collect();
+				if (Object.keys(state.urls).length === total) {
+					if (state.changed && button('Pages')) button('Pages').click();
+					return {total:total, images:Array.from({length:total}, (_,i) => state.urls[i+1])};
+				}
+				if (!state.tick) state.tick = setInterval(collect, 135);
+				return null;
+			})()
+		""".trimIndent()
 		val SERIES = Regex("""/manga/(?!page/)[^/]+/?""")
 		val CHAPTER = Regex("""/chapter-([0-9]+(?:[.-][0-9]+)?)""")
 		val COUNT = Regex("""\b1\s*/\s*(\d+)\b""")

@@ -40,4 +40,18 @@ class CoffeeMangaTest {
 		assertThrows(IOException::class.java) { parser.orderedPages(1, listOf("https://example.org/img/a")) }
 		assertEquals(2, parser.orderedPages(2, listOf("/img/a", "/img/b")).size)
 	}
+
+	@Test fun pickerPreservesAccessAndDecimalChaptersAndRejectsTruncatedLists() {
+		val data = org.json.JSONObject("""{"items":[
+			{"slug":"chapter-3","access":"vip","locked":true},
+			{"slug":"chapter-2","access":"free","locked":false},
+			{"slug":"chapter-0-1","access":"free","locked":false}
+		]}""")
+		assertEquals(null, parser.pickerRows(data, "/manga/a/", 4))
+		val rows = requireNotNull(parser.pickerRows(data, "/manga/a/", 3))
+		assertEquals(listOf(0.1f, 2f), rows.map { it.number })
+		assertEquals("/manga/a/chapter-0-1/", rows.first().url)
+		data.getJSONArray("items").getJSONObject(0).put("slug", "../chapter-1")
+		assertEquals(null, parser.pickerRows(data, "/manga/a/", 3))
+	}
 }

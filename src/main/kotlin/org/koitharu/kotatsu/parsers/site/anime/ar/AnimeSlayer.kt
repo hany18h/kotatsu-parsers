@@ -166,7 +166,7 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 				it == RATING_UNKNOWN
 			} ?: manga.rating,
 			contentRating = parseContentRating(details.optString("anime_age_rating")),
-			chapters = parseEpisodes(animeId, details.optJSONObject("episodes")?.optJSONArray("data")),
+			chapters = parseEpisodes(animeId, episodeRows(details)),
 		)
 	}
 
@@ -180,12 +180,18 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 		val animeId = parts[0]
 		val episodeId = parts[1]
 		val details = loadDetails(animeId) ?: return emptyList()
-		val episodes = details.optJSONObject("episodes")?.optJSONArray("data") ?: return emptyList()
+		val episodes = episodeRows(details) ?: return emptyList()
 		val episode = findEpisode(episodes, episodeId, chapter.number)
 			?: return emptyList()
 		val servers = episode.optJSONArray("episode_urls") ?: return emptyList()
 
-		return resolveAvailable((0 until servers.length()).mapNotNull(servers::optJSONObject), 25_000, ::resolveServer)
+		val available = uniqueServers(servers)
+		val advertised = available.mapNotNull(::serverLink).mapTo(hashSetOf(), ::mirrorKey)
+		val streams = resolveAvailable(available, 18_000) { server ->
+			resolveServer(server, advertised)
+		}
+		if (streams.isEmpty()) throw IOException("لا توجد روابط تشغيل متاحة لهذه الحلقة من أنمي سلاير حاليًا.")
+		return streams
 	}
 
 	private suspend fun loadDetails(animeId: String): JSONObject? {
@@ -261,20 +267,18 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 		}.distinctBy(MangaChapter::id).distinctBy { it.number to it.title }.sortedBy(MangaChapter::number)
 	}
 
-	private suspend fun resolveServer(server: JSONObject): List<AnimeStream> {
+	private suspend fun resolveServer(server: JSONObject, advertised: Set<String>): List<AnimeStream> {
 		val serverName = sequenceOf("episode_server_name", "server_name", "name")
 			.map { key -> server.optString(key) }
 			.firstOrNull(String::isNotBlank)
 			.orEmpty()
 			.trim()
 			.ifEmpty { "Server" }
-		val serverUrl = sequenceOf("episode_url", "url", "file", "link")
-			.map { key -> server.optString(key) }
-			.firstOrNull(String::isNotBlank)
-			?: return emptyList()
+		val serverUrl = serverLink(server) ?: return emptyList()
 		val candidates = when {
 			isDirectMediaUrl(serverUrl) || serverUrl.contains("/get_video?", ignoreCase = true) -> listOf(serverUrl)
-			isOkRuUrl(serverUrl) -> listOf(serverUrl)
+			isOkRuUrl(serverUrl) || serverUrl.contains("mediafire.com/", true) ||
+				serverUrl.contains("streamtape.", true) -> listOf(serverUrl)
 			serverUrl.contains("a-reslayer.com", ignoreCase = true) -> {
 				loadAlternativeLinks(serverUrl)
 			}
@@ -282,7 +286,8 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 				addAll(extractPageLinks(serverUrl, "https://anslayer.com/"))
 				// A failing mirror must never suppress a playable response from the CDN.
 				if (isEmpty()) {
-					alternativeUrlFromCdn(serverUrl)?.let { addAll(loadAlternativeLinks(it)) }
+					alternativeUrlFromCdn(serverUrl)?.takeUnless { mirrorKey(it) in advertised }
+						?.let { addAll(loadAlternativeLinks(it)) }
 				}
 			}.distinct()
 		}
@@ -321,7 +326,16 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 					requestUrl,
 					pageHeaders("https://anslayer.com/"),
 				).parseRaw()
-			}.onFailure { error -> if (firstFailure == null) firstFailure = error }
+			}.onFailure { error ->
+				// Alternate URL encodings cannot repair a broken connection to the same host.
+				if (error is java.io.InterruptedIOException || error is java.net.SocketException ||
+					error is java.net.UnknownHostException || error is javax.net.ssl.SSLException ||
+					error is org.koitharu.kotatsu.parsers.exception.TooManyRequestExceptions ||
+					error is org.jsoup.HttpStatusException && error.statusCode >= 500) {
+					throw IOException("تعذر الاتصال بسيرفر أنمي سلاير البديل. حاول لاحقًا.", error)
+				}
+				if (firstFailure == null) firstFailure = error
+			}
 				.getOrNull() ?: continue
 			receivedResponse = true
 			val links = parseAlternativeLinks(raw)
@@ -441,6 +455,19 @@ internal class AnimeSlayer(context: MangaLoaderContext) : PagedMangaParser(
 
 	internal companion object {
 		/** Return completed providers even if another provider stalls. Preserve source order. */
+		internal fun episodeRows(details: JSONObject): JSONArray? =
+			details.optJSONObject("episodes")?.optJSONArray("data") ?: details.optJSONArray("episodes")
+
+		private fun serverLink(server: JSONObject): String? = sequenceOf("episode_url", "url", "file", "link")
+			.map { server.optString(it).trim() }.firstOrNull { isWebUrl(it) }
+
+		private fun mirrorKey(url: String): String =
+			if (url.startsWith("https://a-reslayer.com/")) url.replace("\\", "%5C").replace("%5c", "%5C") else url
+
+		internal fun uniqueServers(servers: JSONArray): List<JSONObject> =
+			(0 until servers.length()).mapNotNull(servers::optJSONObject)
+				.filter { serverLink(it) != null }.distinctBy { mirrorKey(serverLink(it).orEmpty()) }
+
 		internal suspend fun <T> resolveAvailable(
 			items: List<T>,
 			timeoutMillis: Long,

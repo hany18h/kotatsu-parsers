@@ -342,4 +342,14 @@ internal class CeneleTest {
 		""")
 		assertEquals("أول فقرة آخر فقرة", Cenele.findDirectChapterContent(doc, null)?.text())
 	}
+
+	@Test fun denialIsNotAnInteractiveChallenge() {
+		val denied = Jsoup.parse("<title>Attention Required! | Cloudflare</title><h1>Sorry, you have been blocked</h1>")
+		assertTrue(Cenele.isHardBlock(denied))
+		assertFalse(Cenele.isReadyDocument(denied, "h1"))
+		val challenge = Jsoup.parse("<title>لحظة…</title><form id='challenge-form'></form>")
+		assertFalse(Cenele.isHardBlock(challenge))
+		assertTrue(Cenele.isBlockedDocument(challenge))
+		assertFalse(Cenele.isBlockedDocument(Jsoup.parse("<article>نص الفصل متاح</article>")))
+	}
 }

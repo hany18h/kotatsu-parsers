@@ -754,7 +754,8 @@ internal class MangaTek(private val loaderContext: MangaLoaderContext) :
 
     internal fun isCaptchaPage(document: Document): Boolean {
         val text = (document.title() + " " + document.text()).lowercase(Locale.ROOT)
-        return CAPTCHA_MARKERS.any(text::contains)
+        return CAPTCHA_MARKERS.any(text::contains) || hasInteractiveChallenge(document) ||
+            document.title().startsWith("لحظة") || document.title().contains("just a moment", ignoreCase = true)
     }
 
     private fun siteHeaders(referer: String): Headers = Headers.Builder()
